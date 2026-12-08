@@ -1,0 +1,80 @@
+<header class="ph"><div class="eb">Pi · Trust and safety</div><h1>Pi: trust and safety</h1>
+<p class="lead">Pi has no permission prompts and no built-in sandbox, on purpose. This page explains the security model its own documentation states, what project trust does and does not protect, how the trust decision is made, the four documented ways to isolate Pi, and how to rebuild per-action approval as an extension if you want it. From <code>coding-agent/docs/security.md</code>, <code>containerization.md</code> and <code>project-trust.ts</code> at commit 64dec65.</p>
+<div class="meta"><span>Security model: isolation, not approval</span></div></header>
+
+<p>The launch post called permission prompts in an agent that can run code and reach the network mostly theatre<span class="cite" data-r="1"></span>. The current security documentation turns that opinion into a precise model, and it is worth reading even if you never use Pi, because it is unusually honest about what each control does<span class="cite" data-r="2"></span>.</p>
+<blockquote><ol>
+<li><b>The model</b>: what Pi assumes and what it does not protect</li>
+<li><b>Choosing how to run it</b>: three positions on the isolation spectrum</li>
+<li><b>Project trust</b>: what it protects, what it does not, how it decides</li>
+<li><b>Four isolation recipes</b></li>
+<li><b>Adding approval back</b>, as an extension</li>
+</ol></blockquote>
+
+<h2>The model</h2>
+<p>The documentation's opening paragraphs state three positions<span class="cite" data-r="2"></span>:</p>
+<ul>
+<li><b>Model output is untrusted.</b> Pi can read, change and execute files with the permissions of the account that started it, and does not ask for approval before each tool call. Extensions, package installers, language servers and other child processes run with the same permissions unless an operating-system or virtualization boundary restricts them.</li>
+<li><b>Content can steer the model.</b> Files, comments, instructions, command output and model responses can all carry prompt injection.</li>
+<li><b>Safety comes from limiting access.</b> It comes from limiting the files, credentials, processes and network services Pi can reach. "Watching the transcript, using project trust, and reviewing changes do not create a security boundary."</li>
+</ul>
+<p>That last sentence is the core of the page. A permission prompt is a review, and a review is not a boundary: the <a href="#permissions">Permissions</a> page's evidence on approval fatigue (users approve the overwhelming majority of prompts) is the empirical case for the same conclusion.</p>
+
+<h2>Choosing how to run it</h2>
+<table class="stack"><thead><tr><th>How Pi runs</th><th>What stays protected</th></tr></thead><tbody>
+<tr><td>Directly, as your user</td><td>Only what that user cannot access; a dedicated account narrows it, but the OS and network are shared</td></tr>
+<tr><td>Entirely inside a container, VM or sandbox</td><td>Host files and processes you do not expose; credentials and network services you pass in remain reachable. "Usually the strongest practical option."</td></tr>
+<tr><td>Outside the isolated environment, with only built-in tools inside it</td><td>Host resources, from actions through those tools; Pi and other extensions stay outside, so this is narrower</td></tr>
+</tbody></table>
+<p>The table is from the security documentation<span class="cite" data-r="2"></span>, which also notes that the working folder controls resource discovery and the default location for tools but does not stop commands from reaching other paths<span class="cite" data-r="2"></span>. That is a common misunderstanding: <code>cwd</code> is not a jail.</p>
+
+<h2>Project trust</h2>
+<h3>What it protects</h3>
+<p>Project trust exists so that a folder cannot silently load executable code. A trust decision is required when Pi finds any of these in the working directory: <code>.pi/settings.json</code>, <code>.pi/mcp.json</code>, <code>.pi/extensions</code>, <code>.pi/skills</code>, <code>.pi/prompts</code> or <code>.pi/themes</code>, <code>.pi/SYSTEM.md</code> or <code>.pi/APPEND_SYSTEM.md</code>, or a project <code>.agents/skills</code> in the directory or an ancestor<span class="cite" data-r="2"></span>. Declining skips all of them.</p>
+<h3>What it does not protect</h3>
+<p>The documentation lists the gaps plainly<span class="cite" data-r="2"></span>:</p>
+<ul>
+<li><b>Context files load regardless.</b> <code>AGENTS.override.md</code>, <code>AGENTS.md</code> and <code>CLAUDE.md</code> are loaded whether or not the project is trusted. Instructions in a folder are untrusted input either way.</li>
+<li><b>One setting is read before the decision.</b> The project's session-directory setting is read while selecting a session, before trust is resolved, and declining cannot undo that lookup.</li>
+<li><b>Trust does not limit tools.</b> After start-up, tools act with the process's permissions in trusted and untrusted projects alike.</li>
+</ul>
+<p>The first gap is a deliberate trade: instruction files are text, and refusing to load them would make Pi much less useful in ordinary repositories. The consequence is that a malicious AGENTS.md is a prompt-injection vector in every harness that reads it, which is exactly why the boundary has to be isolation.</p>
+<h3>How the decision is made</h3>
+<ol class="walk">
+<li>A command-line <code>--approve</code> or <code>--no-approve</code> applies first.</li>
+<li>Otherwise, user-level and command-line extensions may handle the <code>project_trust</code> event; the first to answer owns the decision.</li>
+<li>Otherwise, the closest saved decision for the directory or a parent, from <code>~/.pi/agent/trust.json</code>.</li>
+<li>Otherwise, the global <code>defaultProjectTrust</code> setting, default <code>"ask"</code>.</li>
+</ol>
+<p>Non-interactive modes cannot show a prompt, so there <code>ask</code> behaves like <code>never</code>: protected resources are skipped unless the default is <code>always</code> or a flag says otherwise<span class="cite" data-r="2"></span>. Failing closed in automation is the right default: a CI job should never load a pull request's extensions because nobody was there to say no.</p>
+
+<h2>Four isolation recipes</h2>
+<p><code>containerization.md</code> documents four setups and is precise about what each isolates<span class="cite" data-r="3"></span>:</p>
+<table class="stack"><thead><tr><th>Method</th><th>Isolated</th><th>Credentials</th><th>Best for</th></tr></thead><tbody>
+<tr><td>Plain Docker</td><td>Pi, built-in tools, <code>!</code> commands, extensions</td><td>Passed into the container</td><td>A straightforward local boundary</td></tr>
+<tr><td>Docker Sandboxes</td><td>Same</td><td>Stay on the host; substituted by a proxy</td><td>Isolation without exposing the real provider key</td></tr>
+<tr><td>OpenShell</td><td>Same, locally or remotely</td><td>Policy-controlled, with inference routing</td><td>Filesystem, process, network and credential policies</td></tr>
+<tr><td>Gondolin extension</td><td>Built-in tools and <code>!</code> commands only, in a local micro-VM</td><td>Stay on the host, but commands inherit host environment variables</td><td>Keeping the host interface while isolating execution</td></tr>
+</tbody></table>
+<p>The documentation then lists what isolation does not cover: a read-write mount lets Pi modify those files; mounting <code>~/.pi/agent</code> exposes your credentials, settings, extensions and sessions; environment variables passed in are visible inside; network access lets data leave<span class="cite" data-r="3"></span>. The credential-proxy setups are the interesting ones: the agent can call the model provider without ever holding the key, the same egress-proxy idea Codex uses (see <a href="#codex">Codex</a>).</p>
+
+<h2>Adding approval back</h2>
+<p>If you want per-action approval anyway, for instance as a second line behind a container, it is one <code>tool_call</code> handler (see <a href="#pi-extensions">Extensions</a>): inspect the call, ask through <code>ctx.ui.confirm</code>, and return <code>{ block: true, reason }</code> to refuse. Three rules from the documentation and the rest of these docs apply. Gate handlers must fail closed when they cannot decide<span class="cite" data-r="4"></span>. Command-text rules are filters, not boundaries (see the <a href="#permissions">Permissions</a> page's table of what a <code>Bash(curl *)</code> rule does not stop). And in print, JSON or RPC mode there is no user to ask, so an approval extension must deny rather than wait.</p>
+<p>For a ready-made policy engine to put behind such a handler, <code>policy.py</code> on the <a href="#permissions">Permissions</a> page and <code>taint.py</code> (deny outbound calls once untrusted content has entered the session) port directly.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>State the security model in writing, including what each control does not do.</li>
+<li>Treat isolation as the boundary and reviews as hygiene.</li>
+<li>Gate executable project resources behind trust; treat instruction files as untrusted text.</li>
+<li>Fail closed in non-interactive modes.</li>
+<li>Keep provider credentials outside the sandbox behind a substituting proxy.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/security.md">pi-mono: coding-agent/docs/security.md</a>, commit 64dec65 (8 December 2026).</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/containerization.md">pi-mono: coding-agent/docs/containerization.md</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/extensions.md">pi-mono: coding-agent/docs/extensions.md</a>, commit 64dec65.</li>
+</ol>

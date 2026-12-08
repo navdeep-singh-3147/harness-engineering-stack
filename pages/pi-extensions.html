@@ -1,0 +1,193 @@
+<header class="ph"><div class="eb">Pi · Extensions, skills, packages</div><h1>Pi: extensions, skills, packages, MCP and code mode</h1>
+<p class="lead">Everything Pi leaves out of its core comes back as an extension the user can read and change. This page covers where extensions load from, the API (tools, commands, events, context), the five ways handlers compose, the full event list, packages, and the two built-in extensions that answer the launch post's "no MCP" stance: MCP with four exposure levels, and code mode in a QuickJS sandbox. From <code>coding-agent/docs/extensions.md</code>, <code>mcp.md</code>, <code>codemode.md</code> and <code>extensions/types.ts</code> at commit 64dec65.</p>
+<div class="meta"><span>Runnable: pi_extensions.py</span></div></header>
+
+<p>The extension system is the other half of Pi's minimalism. The core refuses to decide policy (permission prompts, step caps, plan mode, sub-agents); the extension API makes each of those a short TypeScript file. The extension documentation is about 20,000 words long<span class="cite" data-r="1"></span>, longer than the whole agent loop, which tells you where the design effort went.</p>
+<blockquote><ol>
+<li><b>Loading</b>: locations, trust, packages</li>
+<li><b>The API</b>: a complete small extension</li>
+<li><b>Events</b>, grouped by stage</li>
+<li><b>How handlers compose</b>, with a runnable model</li>
+<li><b>MCP</b>: four exposure levels, and how they protect the cache</li>
+<li><b>Code mode</b>: scripts that call tools</li>
+<li><b>Skills and prompt templates</b></li>
+</ol></blockquote>
+
+<h2>Loading</h2>
+<p>Extensions are TypeScript or JavaScript files discovered one level deep<span class="cite" data-r="1"></span>:</p>
+<table class="stack"><thead><tr><th>Location</th><th>Scope</th></tr></thead><tbody>
+<tr><td><code>~/.pi/agent/extensions/*.ts</code> or <code>*.js</code></td><td>Global</td></tr>
+<tr><td><code>~/.pi/agent/extensions/*/index.ts</code></td><td>Global, one directory per extension</td></tr>
+<tr><td><code>~/.pi/agent/extensions/*/package.json</code> with a <code>pi.extensions</code> field</td><td>Global, with a manifest for larger packages</td></tr>
+<tr><td><code>.pi/extensions/…</code></td><td>Project-local, same layouts, <b>only after the project is trusted</b></td></tr>
+</tbody></table>
+<p>Settings can add explicit paths and <b>packages</b> from npm or git with pinned versions (for example <code>npm:@foo/bar@1.0.0</code> or <code>git:github.com/user/repo@v1</code>), and built-ins as <code>builtin:&lt;name&gt;</code><span class="cite" data-r="1"></span>. The documentation opens the section with the warning that matters: extensions run with your full system permissions and can execute arbitrary code<span class="cite" data-r="1"></span>. Project trust (see <a href="#pi-safety">Trust and safety</a>) exists mainly so that cloning a repository cannot silently load its <code>.pi/extensions</code>.</p>
+
+<h2>The API</h2>
+<p>An extension is a function that receives the extension API. The quick-start example in the docs shows the three main capabilities in one file: reacting to events, registering a tool with a TypeBox schema, and registering a slash command<span class="cite" data-r="1"></span>.</p>
+<pre data-lang="typescript" data-file="~/.pi/agent/extensions/my-extension.ts (from the docs)"><code>export default function (pi: ExtensionAPI) {
+  pi.on("tool_call", async (event, ctx) =&gt; {
+    if (isToolCallEventType("bash", event) &amp;&amp; event.input.command.includes("rm -rf")) {
+      const ok = await ctx.ui.confirm("Dangerous!", "Allow rm -rf?");
+      if (!ok) return { block: true, reason: "Blocked by user" };
+    }
+  });
+  pi.registerTool({
+    name: "greet", label: "Greet", description: "Greet someone by name",
+    parameters: Type.Object({ name: Type.String({ description: "Name to greet" }) }),
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      return { content: [{ type: "text", text: `Hello, ${params.name}!` }], details: {} };
+    },
+  });
+  pi.registerCommand("hello", { description: "Say hello",
+    handler: async (args, ctx) =&gt; { ctx.ui.notify(`Hello ${args || "world"}!`, "info"); } });
+}</code></pre>
+<p>Three things to notice. The permission prompt Pi does not have is eleven lines here. A tool's <code>execute</code> receives an abort signal and an <code>onUpdate</code> callback for streaming partial results. And the result has the split every Pi tool has: <code>content</code> for the model and <code>details</code> for the UI. Handlers also receive a context object with the UI, the mode (interactive, print, JSON, RPC), the working directory, whether the project is trusted, the session manager and the model registry<span class="cite" data-r="1"></span>.</p>
+
+<h2>Events</h2>
+<table class="stack"><thead><tr><th>Stage</th><th>Events</th><th>What they can do</th></tr></thead><tbody>
+<tr><td>Startup and resources</td><td><code>project_trust</code>, <code>resources_discover</code>, <code>mcp_servers_change</code></td><td>Decide trust; contribute resources</td></tr>
+<tr><td>Session</td><td><code>session_start</code>, <code>session_before_switch</code>, <code>session_before_fork</code>, <code>session_before_compact</code> / <code>session_compact</code>, <code>session_before_tree</code> / <code>session_tree</code>, <code>session_shutdown</code></td><td>Cancel or replace session operations, including compaction</td></tr>
+<tr><td>Agent</td><td><code>before_agent_start</code>, <code>agent_start</code> / <code>agent_end</code>, <code>agent_before_settle</code> / <code>agent_settled</code>, <code>turn_start</code> / <code>turn_end</code></td><td>Change the prompt; decide whether to continue</td></tr>
+<tr><td>Context and provider</td><td><code>context</code>, <code>context_with_system</code>, <code>before_provider_headers</code>, <code>before_provider_request</code>, <code>after_provider_response</code>, <code>provider_stream_event</code>, <code>cache_warming_decision</code></td><td>Rewrite messages and requests; observe raw traffic</td></tr>
+<tr><td>Messages and tools</td><td><code>message_start/update/end</code>, <code>tool_execution_*</code>, <code>tool_call</code>, <code>tool_result</code></td><td>Block or patch calls; rewrite results</td></tr>
+<tr><td>User</td><td><code>input</code>, <code>user_bash</code>, <code>model_select</code>, <code>thinking_level_select</code></td><td>Handle input before the agent sees it</td></tr>
+</tbody></table>
+<p>The list is the extension documentation's table of contents<span class="cite" data-r="1"></span>. Two notes from the <code>tool_call</code> section are worth knowing before you write a permission extension. Sibling tool calls from one assistant message are <b>preflighted sequentially, then executed concurrently</b>, so a <code>tool_call</code> handler cannot rely on seeing its siblings' results. And mutations to <code>event.input</code> are applied to the real execution <b>without re-validation</b>, so a handler that patches arguments is responsible for keeping them valid<span class="cite" data-r="1"></span>.</p>
+
+<h2>How handlers compose</h2>
+<p>When several extensions handle the same event, they run in extension load order, then registration order, and the event's kind decides what a return value means<span class="cite" data-r="1"></span>:</p>
+<table class="stack"><thead><tr><th>Pattern</th><th>Behaviour</th><th>Examples</th></tr></thead><tbody>
+<tr><td>Notification</td><td>Return values ignored</td><td>Streaming events</td></tr>
+<tr><td>In-place mutation</td><td>Later handlers see earlier changes</td><td><code>tool_call.input</code>, provider headers, system-prompt options</td></tr>
+<tr><td>Chained transformation</td><td>Each handler receives the previous one's return value</td><td><code>input</code>, <code>context</code>, <code>tool_result</code>, <code>message_end</code>, <code>before_provider_request</code></td></tr>
+<tr><td>Gate</td><td>A block or "handled" result stops the normal path</td><td>Blocked tool call, handled input, cancelled session operation</td></tr>
+<tr><td>Actionable boundary</td><td>Each handler sees the decision proposed so far</td><td><code>turn_end</code>, <code>agent_before_settle</code></td></tr>
+<tr><td>Last override</td><td>The last handler returning an action wins</td><td><code>cache_warming_decision</code></td></tr>
+</tbody></table>
+<p>The documentation adds a rule every safety extension should follow: "gate handlers should fail closed when their safety decision cannot be made"<span class="cite" data-r="1"></span>. <code>pi_extensions.py</code> models three extensions loaded in order (an audit logger, a wrapper that mutates bash commands, and a guard that blocks and transforms results) and the MCP exposure rules described next.</p>
+<pre data-lang="python" data-file="pi_extensions.py"><code>&quot;&quot;&quot;Pi&#x27;s extension-handler composition rules, modelled in Python from
+coding-agent/docs/extensions.md (&quot;Handler Composition&quot;).
+
+Handlers run in extension load order, then registration order. What a handler&#x27;s
+return value means depends on the event:
+  notification   return ignored (observe only)
+  mutation       later handlers see in-place changes (e.g. tool_call.input)
+  transform      later handlers receive the previous handler&#x27;s return value
+                 (context, tool_result, message_end, input, ...)
+  gate           a block/handled result stops the operation&#x27;s normal path
+  last override  the last handler that returns an action wins
+Also modelled: MCP tool exposure (codemode | deferred | direct | hidden) with
+per-tool overrides where exact names beat patterns and the first pattern wins.
+Run: python pi_extensions.py
+&quot;&quot;&quot;
+import fnmatch
+
+class Bus:
+    def __init__(self): self.handlers = {}
+    def on(self, event, fn): self.handlers.setdefault(event, []).append(fn)
+
+    def tool_call(self, event):                       # mutation + gate
+        for h in self.handlers.get(&quot;tool_call&quot;, []):
+            r = h(event)                              # may mutate event[&quot;input&quot;]
+            if r and r.get(&quot;block&quot;):
+                return {&quot;blocked&quot;: True, &quot;reason&quot;: r.get(&quot;reason&quot;), &quot;by&quot;: h.__name__}
+        return {&quot;blocked&quot;: False, &quot;input&quot;: event[&quot;input&quot;]}
+
+    def tool_result(self, result):                    # chained transform
+        for h in self.handlers.get(&quot;tool_result&quot;, []):
+            result = h(result) or result
+        return result
+
+    def notify(self, event, payload):                 # notification: returns ignored
+        for h in self.handlers.get(event, []): h(payload)
+
+# --- three extensions, loaded in this order -------------------------------
+def audit(bus, log):
+    def audit_calls(e): log.append(f&quot;audit: {e[&#x27;tool&#x27;]} {e[&#x27;input&#x27;]}&quot;)
+    bus.on(&quot;tool_call&quot;, audit_calls)
+
+def profile_wrapper(bus):
+    def source_profile(e):
+        if e[&quot;tool&quot;] == &quot;bash&quot;: e[&quot;input&quot;][&quot;command&quot;] = &quot;source ~/.profile\n&quot; + e[&quot;input&quot;][&quot;command&quot;]
+    bus.on(&quot;tool_call&quot;, source_profile)
+
+def guard(bus):
+    def block_rm(e):
+        if e[&quot;tool&quot;] == &quot;bash&quot; and &quot;rm -rf&quot; in e[&quot;input&quot;][&quot;command&quot;]:
+            return {&quot;block&quot;: True, &quot;reason&quot;: &quot;Dangerous command&quot;}
+    def redact(r): return {**r, &quot;text&quot;: r[&quot;text&quot;].replace(&quot;AKIA123&quot;, &quot;[REDACTED]&quot;)}
+    def cap(r): return {**r, &quot;text&quot;: r[&quot;text&quot;][:40] + (&quot;…&quot; if len(r[&quot;text&quot;]) &gt; 40 else &quot;&quot;)}
+    bus.on(&quot;tool_call&quot;, block_rm); bus.on(&quot;tool_result&quot;, redact); bus.on(&quot;tool_result&quot;, cap)
+
+def exposure(tool, server_default, overrides):
+    if tool in overrides: return overrides[tool]
+    for pattern, value in overrides.items():
+        if any(c in pattern for c in &quot;*?&quot;) and fnmatch.fnmatch(tool, pattern): return value
+    return server_default
+
+if __name__ == &quot;__main__&quot;:
+    log, bus = [], Bus()
+    audit(bus, log); profile_wrapper(bus); guard(bus)
+    for cmd in [&quot;pytest -q&quot;, &quot;rm -rf build&quot;]:
+        r = bus.tool_call({&quot;tool&quot;: &quot;bash&quot;, &quot;input&quot;: {&quot;command&quot;: cmd}})
+        print(f&quot;{cmd!r:&lt;16} -&gt;&quot;, f&quot;BLOCKED by {r[&#x27;by&#x27;]}: {r[&#x27;reason&#x27;]}&quot; if r[&quot;blocked&quot;]
+              else &quot;runs as &quot; + repr(r[&quot;input&quot;][&quot;command&quot;]))
+    print(&quot;audit saw (it ran first, before the wrapper mutated the input):&quot;); [print(&quot;  &quot;, l) for l in log]
+    print(&quot;result after transforms:&quot;, bus.tool_result({&quot;text&quot;: &quot;env shows AKIA123 and a very long tail of output here&quot;})[&quot;text&quot;])
+    print(&quot;\nMCP exposure for server &#x27;github&#x27; (default deferred):&quot;)
+    ov = {&quot;search_code&quot;: &quot;direct&quot;, &quot;get_*&quot;: &quot;codemode&quot;, &quot;delete_*&quot;: &quot;hidden&quot;}
+    for t in [&quot;search_code&quot;, &quot;get_issue&quot;, &quot;delete_repo&quot;, &quot;create_pr&quot;]:
+        print(f&quot;   {t:&lt;12} -&gt; {exposure(t, &#x27;deferred&#x27;, ov)}&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>&#x27;pytest -q&#x27;      -&gt; runs as &#x27;source ~/.profile\npytest -q&#x27;
+&#x27;rm -rf build&#x27;   -&gt; BLOCKED by block_rm: Dangerous command
+audit saw (it ran first, before the wrapper mutated the input):
+   audit: bash {&#x27;command&#x27;: &#x27;pytest -q&#x27;}
+   audit: bash {&#x27;command&#x27;: &#x27;rm -rf build&#x27;}
+result after transforms: env shows [REDACTED] and a very long tai…
+
+MCP exposure for server &#x27;github&#x27; (default deferred):
+   search_code  -&gt; direct
+   get_issue    -&gt; codemode
+   delete_repo  -&gt; hidden
+   create_pr    -&gt; deferred</code></pre>
+<p>Load order is visible in the first lines: the audit extension ran before the wrapper, so it logged the command before <code>source ~/.profile</code> was prepended. If your audit log must record what actually executed, load it last, or log from <code>tool_execution_start</code> instead.</p>
+
+<h2>MCP: four exposure levels</h2>
+<p>The launch post rejected MCP because tool schemas cost tokens on every call<span class="cite" data-r="2"></span>. The built-in MCP support keeps that cost under control with an <b>exposure</b> setting per server and per tool<span class="cite" data-r="3"></span>:</p>
+<table class="stack"><thead><tr><th>Exposure</th><th>How the model reaches the tool</th><th>Use for</th></tr></thead><tbody>
+<tr><td><code>codemode</code> (default)</td><td>Not declared; callable from code-mode scripts, which discover it with <code>api()</code></td><td>General servers, especially when calls should be combined or filtered</td></tr>
+<tr><td><code>deferred</code></td><td>Not declared until <code>tool_search</code> loads it for the next call</td><td>Large servers whose tools should be called directly after discovery</td></tr>
+<tr><td><code>direct</code></td><td>Declared like a built-in tool</td><td>Small, frequently used tool sets</td></tr>
+<tr><td><code>hidden</code></td><td>Registered but unreachable</td><td>Tools that must stay unavailable</td></tr>
+</tbody></table>
+<p>Per-tool overrides take exact names or <code>*</code> patterns; exact names win, then the first matching pattern<span class="cite" data-r="3"></span>. The documentation's example exposes a GitHub server as deferred, makes <code>search_code</code> direct, routes <code>get_*</code> through code mode, and hides <code>delete_*</code>: a permission policy expressed as visibility.</p>
+<p>The cache is protected explicitly. Servers whose tools are not declared are summarized in an <code>mcp_servers</code> section of the system prompt; when that section changes (for example, a server finishes connecting), Pi <b>appends the new section to the conversation instead of changing tool declarations, so earlier messages stay cached</b>, and tools loaded by <code>tool_search</code> are recorded in the transcript and stay declared on that branch<span class="cite" data-r="3"></span>. That is the section-patch mechanism from <a href="#pi-prompt">System prompt and context</a> doing real work.</p>
+<p>Two more details: text results over 20 KB reach the model with their middle removed and the full text saved to a temp file (code-mode scripts get the complete result); and resource reads are retried once after a transient HTTP error, while tool calls are never retried, "because the server may already have performed them"<span class="cite" data-r="3"></span>.</p>
+
+<h2>Code mode</h2>
+<p>The <code>codemode</code> tool takes raw JavaScript, run as the body of an async function in a <b>QuickJS sandbox with no Node APIs, file system, network or timers</b>; scripts reach the outside world only through tools and models<span class="cite" data-r="4"></span>. An optional first line sets options such as <code>max_output_tokens</code> (default 10,000, keeping the start and end of longer output and saving the rest to a temp file) and a hard <code>timeout_ms</code> for the whole script<span class="cite" data-r="4"></span>. The documentation is careful about semantics that matter: tool calls are real, so calls made before a failure are not undone; calls still running when the script ends are cancelled; unawaited promises are discarded<span class="cite" data-r="4"></span>. This is the code-mode pattern from the <a href="#tools">Tools</a> primitive page, with the sandbox made explicit: the script itself can do nothing except call tools, so all its power is mediated by the same tool layer (and the same <code>tool_call</code> handlers) as direct calls.</p>
+
+<h2>Skills and prompt templates</h2>
+<p>Skills are directories with a <code>SKILL.md</code>, listed in the prompt as an index and loaded on demand with the read tool (see <a href="#pi-prompt">System prompt and context</a>). They are discovered from global and project locations, including a project's <code>.agents/skills</code> in the working directory or an ancestor, and project skills load only after trust<span class="cite" data-r="5"></span>. Prompt templates are reusable prompts invoked as slash commands. Both, like extensions, can ship in packages.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Keep policy out of the core; expose events instead, and document how handlers compose.</li>
+<li>Split tool results into model content and UI details.</li>
+<li>Make exposure a setting: direct, deferred, code-mode-only, hidden.</li>
+<li>Append prompt-section changes rather than redeclaring tools.</li>
+<li>Never retry an MCP tool call automatically.</li>
+<li>Sandbox code-mode scripts so their only capability is calling tools.</li>
+<li>Gate handlers fail closed.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/extensions.md">pi-mono: coding-agent/docs/extensions.md</a>, commit 64dec65 (8 December 2026).</li>
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/mcp.md">pi-mono: coding-agent/docs/mcp.md</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/codemode.md">pi-mono: coding-agent/docs/codemode.md</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/security.md">pi-mono: coding-agent/docs/security.md</a>, commit 64dec65.</li>
+</ol>

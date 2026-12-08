@@ -1,0 +1,190 @@
+<header class="ph"><div class="eb">Pi · Compaction</div><h1>Pi: compaction</h1>
+<p class="lead">How Pi decides to compact, where it cuts, what it sends to the summarizer, how it handles a cut in the middle of a turn, how it carries file history forward, and the three automatic cases (threshold, overflow with retry, overflow without retry) with every guard the source adds against compacting twice. Read from <code>coding-agent/src/core/compaction/</code> and <code>agent-session.ts</code> at commit 64dec65.</p>
+<div class="meta"><span>Runnable: pi_compaction.py</span></div></header>
+
+<p>Pi's launch post argued for leaving compaction out<span class="cite" data-r="1"></span>. The current code has a complete, careful implementation, and because Pi is small it is the easiest production compaction system to read end to end. This page walks it in the order it runs.</p>
+<blockquote><ol>
+<li><b>The settings</b> and how tokens are counted</li>
+<li><b>When compaction runs</b>: three automatic cases and their guards</li>
+<li><b>Where to cut</b>: the cut-point algorithm and split turns</li>
+<li><b>What the summarizer sees</b>: serialization and truncation</li>
+<li><b>The prompts</b>: first summary, update, and turn prefix</li>
+<li><b>What is carried forward</b>: file operations</li>
+<li><b>A runnable port</b>, and what to copy</li>
+</ol></blockquote>
+
+<h2>The settings, and counting tokens</h2>
+<p>Three settings drive everything: <code>enabled</code>, <code>reserveTokens</code> (default 16,384) and <code>keepRecentTokens</code> (default 20,000)<span class="cite" data-r="2"></span>. The trigger is a single comparison in <code>shouldCompact</code>: compact when the context is larger than the window minus the reserve<span class="cite" data-r="2"></span>. The reserve exists so that the next reply, and the summarization call itself, always fit.</p>
+<p>Where do the context numbers come from? Preferably from the provider: the usage reported with the last assistant message. When that is missing (an error response, a malformed reply with zero usage), Pi estimates. The estimator is deliberately crude and documented as conservative: characters divided by four, rounded up, counting text, thinking blocks, and tool-call names plus their JSON arguments<span class="cite" data-r="2"></span>. Overestimating is the safe direction: compacting a little early costs one summary, while underestimating means a rejected request.</p>
+
+<h2>When compaction runs</h2>
+<p>After each run, <code>_checkCompaction</code> in <code>agent-session.ts</code> decides between three automatic cases. Its doc comment lists them, and the body is a sequence of guards<span class="cite" data-r="3"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 360" role="img" aria-label="Pi compaction decision">
+<defs><marker id="pc1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Guards first" data-d="Skip if compaction is disabled; skip if the user aborted; skip if the message came from a different model (an overflow from a small-context model must not compact for a large one); skip if the message is older than the latest compaction (its usage describes the old, larger context)."><rect class="bx" x="20" y="20" width="250" height="110" rx="10"/><text class="h" x="34" y="44">Guards</text><text class="sm" x="34" y="66">disabled · aborted</text><text class="sm" x="34" y="84">different model</text><text class="sm" x="34" y="102">older than last compaction</text></g>
+<g data-t="Overflow, needs retry (case 1)" data-d="The request failed with context overflow, or the reply was cut off below the model's own output limit. Remove the failed attempt from context, compact, and retry the turn once. A second overflow in the same recovery fails with a clear message."><rect class="r" x="310" y="20" width="200" height="110" rx="10"/><text class="h" x="324" y="44">1 · Overflow + retry</text><text class="sm" x="324" y="66">drop failed attempt,</text><text class="sm" x="324" y="84">compact, retry once</text></g>
+<g data-t="Overflow, completed (case 2)" data-d="A reply completed successfully but the context now exceeds the window. Compact, but do not retry, because a completed assistant reply cannot be continued."><rect class="a" x="540" y="20" width="200" height="110" rx="10"/><text class="h" x="554" y="44">2 · Overflow, done</text><text class="sm" x="554" y="66">compact, keep reply,</text><text class="sm" x="554" y="84">no retry</text></g>
+<g data-t="Threshold (case 3)" data-d="Context crossed window minus reserve. For error or zero-usage replies, estimate from the messages instead, but only if the usage being used is newer than the last compaction. Compact without retry."><rect class="t" x="310" y="170" width="200" height="110" rx="10"/><text class="h" x="324" y="194">3 · Threshold</text><text class="sm" x="324" y="216">tokens > window − reserve</text><text class="sm" x="324" y="234">estimate if no usage</text></g>
+<g data-t="_runAutoCompaction" data-d="Emits compaction_start with the reason, runs the session_before_compact extension hook (which may cancel or supply its own result), then calls compact() from the compaction module."><rect class="b" x="540" y="170" width="200" height="110" rx="10"/><text class="h" x="554" y="194">_runAutoCompaction</text><text class="sm" x="554" y="216">hook may cancel or</text><text class="sm" x="554" y="234">replace, then compact()</text></g>
+<path class="ln" d="M270 75H308" marker-end="url(#pc1)"/><path class="ln" d="M510 75H538" marker-end="url(#pc1)"/><path class="ln" d="M145 130C145 230 250 225 308 225" marker-end="url(#pc1)"/><path class="ln" d="M510 225H538" marker-end="url(#pc1)"/><path class="ln" d="M640 130V168" marker-end="url(#pc1)"/><path class="ln" d="M410 130C410 150 600 150 610 168" marker-end="url(#pc1)"/>
+</svg>
+<figcaption>Click each box. The guards are what make compaction safe to run automatically.</figcaption>
+</figure>
+<p>The guards deserve their own discussion, because each is a bug someone hit:</p>
+<ul>
+<li><b>Different model.</b> If you switch from a smaller-context model to a larger one, an overflow error produced by the old model must not trigger compaction for the new one. The check uses the physical model that produced the message<span class="cite" data-r="3"></span>.</li>
+<li><b>Stale usage.</b> Messages kept from before a compaction carry usage numbers that describe the old, larger context. Without a check, the first turn after compacting would immediately trigger another compaction. Pi skips any assistant message older than the latest compaction entry, and when estimating, rejects usage that predates it<span class="cite" data-r="3"></span>.</li>
+<li><b>One recovery attempt.</b> Overflow recovery sets a flag; a second overflow during the same recovery stops with "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."<span class="cite" data-r="3"></span> Without the flag, a single message larger than the window would loop forever.</li>
+<li><b>Recoverable truncation.</b> A reply cut off by the token limit is also treated as recoverable, if it ended below the model's own maximum output: the window, not the model, was the constraint<span class="cite" data-r="3"></span>.</li>
+</ul>
+<p>Before compacting, <code>_runAutoCompaction</code> emits an event with the reason (<code>manual</code>, <code>threshold</code> or <code>overflow</code>) and calls the <code>session_before_compact</code> extension hook, which can cancel compaction or provide its own result<span class="cite" data-r="3"></span>. That hook is how an extension would plug in a different strategy, such as a memory flush before summarizing.</p>
+
+<h2>Where to cut</h2>
+<p><code>findCutPoint</code> walks backwards from the newest entry, adding up estimated tokens, until it has accumulated <code>keepRecentTokens</code>. Its documented rule: it can cut at a user or an assistant message, <b>never at a tool result</b>; if it cuts at an assistant message with tool calls, their results come after and are kept<span class="cite" data-r="2"></span>. Cutting at a tool result would leave a result without its call, which providers reject. A comment covers one more case: if trailing tool results alone exceed the budget, the cut moves to the assistant message that issued them rather than falling back to the start of the session<span class="cite" data-r="2"></span>.</p>
+<p>The cut does not have to land on a user message. When it lands in the middle of a turn, the result is a <b>split turn</b>: the turn's beginning (the user's request and the first steps) would be summarized, while its end is kept. Pi handles this with two summaries: the usual history summary for everything before the turn, and a separate <b>turn-prefix summary</b> for the part of the current turn that was cut off<span class="cite" data-r="2"></span>. The user's request for the in-progress turn is never simply lost.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 170" role="img" aria-label="Split turn compaction">
+<g data-t="History summary" data-d="Everything before the turn containing the cut is summarized with the main structured prompt (or merged into the previous summary)."><rect class="b" x="20" y="40" width="250" height="60" rx="8"/><text class="h" x="34" y="66">earlier turns</text><text class="sm" x="34" y="86">→ history summary</text></g>
+<g data-t="Turn-prefix summary" data-d="The beginning of the current turn (user request and early steps) is summarized separately: original request, progress so far, context needed to continue. Only what is explicitly present; no inventing later messages."><rect class="a" x="290" y="40" width="200" height="60" rx="8"/><text class="h" x="304" y="66">turn start …</text><text class="sm" x="304" y="86">→ turn-prefix summary</text></g>
+<g data-t="Kept verbatim" data-d="From the cut point to the newest entry, about keepRecentTokens, kept exactly as is. The cut is at a user or assistant message, never a tool result."><rect class="t" x="510" y="40" width="230" height="60" rx="8"/><text class="h" x="524" y="66">… rest of turn</text><text class="sm" x="524" y="86">kept verbatim (~20k)</text></g>
+<path class="ln" d="M500 20V120" stroke-dasharray="4 3"/><text class="sm" x="470" y="140">cut point</text>
+</svg>
+<figcaption>Click each part. The dashed line is the cut.</figcaption>
+</figure>
+
+<h2>What the summarizer sees</h2>
+<p>The summarizer does not receive the raw messages. <code>serializeConversation</code> turns them into a plain transcript: <code>[User]:</code>, <code>[Assistant]:</code>, <code>[Assistant tool calls]: name(arg=value, …)</code> and <code>[Tool result]:</code>, with each tool result cut to its first 2,000 characters plus a note of how many were dropped<span class="cite" data-r="4"></span>. This is a quiet, important choice. Tool results dominate long sessions (a test log, a file read), and a summarizer needs to know that a test failed, not to read all 14,000 characters of it. In the runnable example below, a 38,000-character history becomes about 2,000 characters of summarizer input. System messages are excluded: they are prompt state, not conversation, and the compaction entry carries their replay separately<span class="cite" data-r="2"></span>.</p>
+<p>The serialized text is wrapped in <code>&lt;conversation&gt;</code> tags; if a previous summary exists, it is included in <code>&lt;previous-summary&gt;</code> tags; and the instructions come last<span class="cite" data-r="2"></span>.</p>
+
+<h2>The prompts</h2>
+<p>There are three, and the difference between them is the lesson.</p>
+<h3>First summary</h3>
+<p>The first compaction asks for "a structured context checkpoint summary that another LLM will use to continue the work", in an exact format: Goal; Constraints &amp; Preferences; Progress, split into Done (as checked boxes), In Progress and Blocked; Key Decisions with a rationale each; Next Steps as an ordered list; and Critical Context. It ends: "Keep each section concise. Preserve exact file paths, function names, and error messages."<span class="cite" data-r="2"></span></p>
+<h3>Update, not re-summary</h3>
+<p>Every later compaction uses a different prompt: incorporate the new messages into the existing summary. Its rules: preserve all existing information, add new progress and decisions, move items from In Progress to Done when completed, update Next Steps, preserve exact identifiers, and remove things only if they are no longer relevant<span class="cite" data-r="2"></span>. Summarizing a summary loses detail every time; updating it keeps the structure stable and lets old constraints survive many compactions.</p>
+<h3>Turn prefix</h3>
+<p>For a split turn: "Create a concise checkpoint of the user's request and the progress shown above", with sections Original Request, Progress So Far and Context Needed to Continue, and the instruction "Only summarize information explicitly present above. Do not infer or recreate later messages."<span class="cite" data-r="2"></span> The last sentence matters because the summarizer can see that the turn continues and might otherwise guess what happened next.</p>
+
+<h2>What is carried forward</h2>
+<p>A compaction entry stores more than text. Its details record <code>readFiles</code> and <code>modifiedFiles</code>, collected from the tool calls in the compacted span <i>plus</i> the lists from the previous compaction<span class="cite" data-r="2"></span>. So after any number of compactions, Pi still knows every file the session has read or changed, even if no summary mentions them. That is the identifier-preservation idea from the <a href="#compaction">Compaction</a> primitive page, implemented as structured data rather than trusted to the summarizer.</p>
+
+<h2>The algorithm in Python</h2>
+<p><code>pi_compaction.py</code> ports the planning half: estimation, the threshold, the cut-point walk with its never-cut-at-a-tool-result rule and split-turn detection, serialization with truncation, and file-operation carry-forward.</p>
+<pre data-lang="python" data-file="pi_compaction.py"><code>&quot;&quot;&quot;Pi&#x27;s compaction planning, ported from packages/coding-agent/src/core/compaction/.
+
+  estimate_tokens : chars / 4, rounded up (deliberately conservative)
+  should_compact  : context_tokens &gt; context_window - reserve_tokens (16,384)
+  find_cut_point  : walk back from the newest entry until keep_recent_tokens
+                    (20,000) are kept; cut only at a user or assistant message,
+                    never at a tool result; report a &quot;split turn&quot; when the cut
+                    lands mid-turn, which gets its own turn-prefix summary
+  serialize       : the text sent to the summarizer, tool results cut to 2,000 chars
+  file_ops        : read / modified files carried forward across compactions
+Run: python pi_compaction.py
+&quot;&quot;&quot;
+import json, math
+
+RESERVE, KEEP_RECENT, TOOL_RESULT_MAX = 16_384, 20_000, 2_000
+
+def estimate_tokens(m):
+    if m[&quot;role&quot;] == &quot;assistant&quot;:
+        chars = len(m.get(&quot;text&quot;, &quot;&quot;)) + sum(len(c[&quot;name&quot;]) + len(json.dumps(c[&quot;args&quot;])) for c in m.get(&quot;calls&quot;, []))
+    else:
+        chars = len(m.get(&quot;text&quot;, &quot;&quot;))
+    return math.ceil(chars / 4)
+
+def should_compact(context_tokens, window, reserve=RESERVE):
+    return context_tokens &gt; window - reserve
+
+def valid_cut_points(entries):
+    return [i for i, e in enumerate(entries) if e[&quot;role&quot;] in (&quot;user&quot;, &quot;assistant&quot;)]
+
+def find_cut_point(entries, keep=KEEP_RECENT):
+    cuts = valid_cut_points(entries)
+    acc, cut = 0, cuts[0]
+    for i in range(len(entries) - 1, -1, -1):
+        acc += estimate_tokens(entries[i])
+        if acc &gt;= keep:
+            cut = next((c for c in cuts if c &gt;= i), cuts[-1])
+            break
+    turn_start = next((j for j in range(cut, -1, -1) if entries[j][&quot;role&quot;] == &quot;user&quot;), -1)
+    split = entries[cut][&quot;role&quot;] != &quot;user&quot;
+    return cut, (turn_start if split else -1), split
+
+def serialize(msgs):
+    out = []
+    for m in msgs:
+        if m[&quot;role&quot;] == &quot;user&quot;: out.append(f&quot;[User]: {m[&#x27;text&#x27;]}&quot;)
+        elif m[&quot;role&quot;] == &quot;assistant&quot;:
+            if m.get(&quot;text&quot;): out.append(f&quot;[Assistant]: {m[&#x27;text&#x27;]}&quot;)
+            if m.get(&quot;calls&quot;):
+                out.append(&quot;[Assistant tool calls]: &quot; + &quot;; &quot;.join(
+                    f&quot;{c[&#x27;name&#x27;]}(&quot; + &quot;, &quot;.join(f&quot;{k}={json.dumps(v)}&quot; for k, v in c[&quot;args&quot;].items()) + &quot;)&quot; for c in m[&quot;calls&quot;]))
+        else:
+            t = m[&quot;text&quot;]
+            if len(t) &gt; TOOL_RESULT_MAX:
+                t = t[:TOOL_RESULT_MAX] + f&quot;\n\n[... {len(m[&#x27;text&#x27;]) - TOOL_RESULT_MAX} more characters truncated]&quot;
+            out.append(f&quot;[Tool result]: {t}&quot;)
+    return &quot;\n\n&quot;.join(out)
+
+def file_ops(msgs, previous=None):
+    ops = {&quot;read&quot;: set((previous or {}).get(&quot;readFiles&quot;, [])), &quot;modified&quot;: set((previous or {}).get(&quot;modifiedFiles&quot;, []))}
+    for m in msgs:
+        for c in m.get(&quot;calls&quot;, []):
+            if c[&quot;name&quot;] == &quot;read&quot;: ops[&quot;read&quot;].add(c[&quot;args&quot;][&quot;path&quot;])
+            if c[&quot;name&quot;] in (&quot;edit&quot;, &quot;write&quot;): ops[&quot;modified&quot;].add(c[&quot;args&quot;][&quot;path&quot;])
+    return {&quot;readFiles&quot;: sorted(ops[&quot;read&quot;]), &quot;modifiedFiles&quot;: sorted(ops[&quot;modified&quot;])}
+
+if __name__ == &quot;__main__&quot;:
+    # a session: 3 turns; turn 3 is a long tool-heavy turn
+    s = [{&quot;role&quot;: &quot;user&quot;, &quot;text&quot;: &quot;Fix the TTL bug in auth/token.py. Never edit tests/.&quot;},
+         {&quot;role&quot;: &quot;assistant&quot;, &quot;calls&quot;: [{&quot;name&quot;: &quot;read&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;auth/token.py&quot;}}]},
+         {&quot;role&quot;: &quot;toolResult&quot;, &quot;text&quot;: &quot;x&quot; * 24_000},
+         {&quot;role&quot;: &quot;assistant&quot;, &quot;calls&quot;: [{&quot;name&quot;: &quot;edit&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;auth/token.py&quot;, &quot;edits&quot;: &quot;...&quot;}}]},
+         {&quot;role&quot;: &quot;toolResult&quot;, &quot;text&quot;: &quot;ok&quot;},
+         {&quot;role&quot;: &quot;user&quot;, &quot;text&quot;: &quot;Now run the full test suite and fix whatever fails.&quot;}]
+    for k in range(6):
+        s += [{&quot;role&quot;: &quot;assistant&quot;, &quot;calls&quot;: [{&quot;name&quot;: &quot;bash&quot;, &quot;args&quot;: {&quot;command&quot;: f&quot;pytest tests/part{k}&quot;}}]},
+              {&quot;role&quot;: &quot;toolResult&quot;, &quot;text&quot;: &quot;F&quot; * 14_000}]
+    total = sum(estimate_tokens(m) for m in s)
+    print(f&quot;entries {len(s)}, estimated context {total:,} tokens&quot;)
+    for window in (128_000, 32_000):
+        print(f&quot;  window {window:&gt;7,}: compact? {should_compact(total, window)} (threshold {window - RESERVE:,})&quot;)
+    cut, turn_start, split = find_cut_point(s)
+    kept = sum(estimate_tokens(m) for m in s[cut:])
+    print(f&quot;cut at entry {cut} ({s[cut][&#x27;role&#x27;]}), keeping {kept:,} tokens; split turn: {split}&quot;
+          + (f&quot;, turn started at entry {turn_start}&quot; if split else &quot;&quot;))
+    print(&quot;  history summary covers entries&quot;, f&quot;0..{turn_start - 1 if split else cut - 1}&quot;,
+          &quot;| turn-prefix summary covers&quot;, f&quot;{turn_start}..{cut - 1}&quot; if split else &quot;nothing&quot;)
+    text = serialize(s[:turn_start if split else cut])
+    print(f&quot;serialized for the summarizer: {len(text):,} chars (raw {sum(len(m.get(&#x27;text&#x27;,&#x27;&#x27;)) for m in s[:cut]):,})&quot;)
+    print(&quot;file ops carried forward:&quot;, file_ops(s[:cut], previous={&quot;readFiles&quot;: [&quot;README.md&quot;]}))
+</code></pre>
+<pre data-lang="text" data-file="output"><code>entries 18, estimated context 27,107 tokens
+  window 128,000: compact? False (threshold 111,616)
+  window  32,000: compact? True (threshold 15,616)
+cut at entry 8 (assistant), keeping 17,550 tokens; split turn: True, turn started at entry 5
+  history summary covers entries 0..4 | turn-prefix summary covers 5..7
+serialized for the summarizer: 2,252 chars (raw 38,105)
+file ops carried forward: {&#x27;readFiles&#x27;: [&#x27;README.md&#x27;, &#x27;auth/token.py&#x27;], &#x27;modifiedFiles&#x27;: [&#x27;auth/token.py&#x27;]}</code></pre>
+<p>Reading the output: in a 128k window nothing happens; in a 32k window the 27k-token session crosses the 15,616 threshold. The walk passes 20,000 tokens at a tool result, so the cut snaps forward to the next assistant message, keeping slightly less than the target; that cut is inside the second turn, so it is a split turn whose prefix (entries 5 to 7) gets its own summary. The summarizer input is about 6% of the raw text, and the file lists carry <code>README.md</code> forward from a previous compaction.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>A reserve-based threshold, a conservative estimator, and provider usage when available.</li>
+<li>The four guards: different model, stale usage, one recovery attempt, recoverable truncation.</li>
+<li>Never cut at a tool result; summarize a split turn's prefix separately.</li>
+<li>Serialize for the summarizer and truncate tool results hard.</li>
+<li>Update the previous summary instead of summarizing it.</li>
+<li>Carry file lists as structured data across compactions.</li>
+<li>A pre-compaction hook that can cancel or replace the strategy.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/compaction/compaction.ts">pi-mono: packages/coding-agent/src/core/compaction/compaction.ts</a>, commit 64dec65 (8 December 2026).</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/agent-session.ts">pi-mono: packages/coding-agent/src/core/agent-session.ts</a> (<code>_checkCompaction</code>, <code>_runAutoCompaction</code>), commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/compaction/utils.ts">pi-mono: packages/coding-agent/src/core/compaction/utils.ts</a> (<code>serializeConversation</code>), commit 64dec65.</li>
+</ol>

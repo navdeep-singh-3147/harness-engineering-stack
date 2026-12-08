@@ -1,0 +1,196 @@
+<header class="ph"><div class="eb">Build · 1 of 4</div><h1>Reference architecture</h1>
+<p class="lead">Everything on the primitive and harness pages, assembled into one design you can build for a team: six planes with hard interfaces, one request traced across them, and the invariants that keep it correct as it scales.</p>
+<div class="meta"><span>Runnable: planes.py</span></div></header>
+
+<p class="thesis">The runtime is stateless per turn and replaceable. The execution plane is the only thing that touches the world. The event log is the only source of truth.</p>
+
+<h2>Six planes</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 560" role="img" aria-label="Six planes: interfaces, gateway, agent runtime, execution plane, state plane, observability">
+<defs><marker id="ar1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Interfaces" data-d="Every way work arrives: CLI/TUI, web, chat channels, SDK, cron and webhooks, IDE via ACP. They normalize input and render events; they hold no session state. Seen in: OpenClaw and Hermes channels, Claude Code's SDK, DeepSeek's profiles."><rect class="bx" x="20" y="16" width="720" height="56" rx="10"/><text class="h" x="36" y="40">Interfaces</text><text class="sm" x="36" y="60">CLI and TUI · web · chat channels · SDK · cron and webhooks · IDE (ACP)</text></g>
+<g data-t="Gateway and session service" data-d="Authenticates, resolves session keys, keeps one serial queue per session and lane caps across sessions, applies per-tenant quotas and provider rate limits, and decides queue mode for mid-run messages. Seen in: OpenClaw's gateway. See the Sessions page."><rect class="bx" x="20" y="96" width="720" height="56" rx="10"/><text class="h" x="36" y="120">Gateway and session service</text><text class="sm" x="36" y="140">auth · session keys · one serial queue per session · lanes and quotas · steering · rate limits</text></g>
+<g data-t="Agent runtime" data-d="A stateless worker that runs one turn: loop, context pipeline, model adapter, tool router. It reads history from the state plane at the start of a turn and appends every event as it goes, so any worker can pick up any session after a crash."><rect class="b" x="20" y="176" width="720" height="140" rx="12"/><text class="h" x="36" y="200">Agent runtime (stateless worker, one per turn)</text></g>
+<g data-t="Loop" data-d="Steps within a turn; caps on steps, time and spend; abort; retries; fallback model. See the Agent loop page."><rect class="bx" x="36" y="214" width="166" height="88" rx="8"/><text class="h" x="48" y="236">Loop</text><text class="sm" x="48" y="256">turns and steps</text><text class="sm" x="48" y="272">caps, abort, retries</text><text class="sm" x="48" y="288">fallback model</text></g>
+<g data-t="Context pipeline" data-d="Tiered prompt assembly with a cache-stable prefix; tool-result budgets; clearing and summarization behind thresholds. See Context, Caching and Compaction."><rect class="bx" x="214" y="214" width="166" height="88" rx="8"/><text class="h" x="226" y="236">Context pipeline</text><text class="sm" x="226" y="256">prompt tiers</text><text class="sm" x="226" y="272">budgets, compaction</text><text class="sm" x="226" y="288">cache-stable prefix</text></g>
+<g data-t="Model adapter" data-d="One stream(context, tools) interface over providers; usage and cache statistics on every call; routing by step type (main loop vs search vs summary vs classifier)."><rect class="bx" x="392" y="214" width="166" height="88" rx="8"/><text class="h" x="404" y="236">Model adapter</text><text class="sm" x="404" y="256">providers, streaming</text><text class="sm" x="404" y="272">usage, cache stats</text><text class="sm" x="404" y="288">routing by step type</text></g>
+<g data-t="Tool router" data-d="Hooks before and after each call, the policy engine, approvals, and concurrency classes (reads in parallel, writes serial). It never executes anything itself; it hands allowed calls to the execution plane."><rect class="bx" x="570" y="214" width="154" height="88" rx="8"/><text class="h" x="582" y="236">Tool router</text><text class="sm" x="582" y="256">hooks, policy</text><text class="sm" x="582" y="272">approvals</text><text class="sm" x="582" y="288">concurrency</text></g>
+<g data-t="Execution plane" data-d="An OS sandbox, container or microVM per session; egress only through a proxy with a domain allowlist; protected paths; no long-lived secrets inside (inject short-lived credentials through the proxy); checkpoints so side effects can be rolled back. See Sandboxing."><rect class="r" x="20" y="340" width="352" height="110" rx="12"/><text class="h" x="36" y="364">Execution plane</text><text class="sm" x="36" y="386">OS sandbox, container or microVM per session</text><text class="sm" x="36" y="404">egress proxy with a domain allowlist</text><text class="sm" x="36" y="422">protected paths; no long-lived secrets inside</text><text class="sm" x="36" y="440">checkpoints for reversible side effects</text></g>
+<g data-t="State plane" data-d="The append-only event log (source of truth), a blob store for large tool outputs, memory files with a hybrid index, the skills registry and instruction files. Everything the model saw can be rebuilt from here."><rect class="t" x="388" y="340" width="352" height="110" rx="12"/><text class="h" x="404" y="364">State plane</text><text class="sm" x="404" y="386">append-only event log (source of truth)</text><text class="sm" x="404" y="404">blob store for large outputs</text><text class="sm" x="404" y="422">memory files + hybrid search index</text><text class="sm" x="404" y="440">skills registry, instruction files</text></g>
+<g data-t="Observability and evals" data-d="OpenTelemetry spans per turn, step and tool call (into Langfuse or similar); the eval runner in CI; cost per successful task; trajectory export for regression suites and training."><rect class="g" x="20" y="476" width="720" height="60" rx="10"/><text class="h" x="36" y="500">Observability and evals</text><text class="sm" x="36" y="520">OTel spans per turn, step and tool · eval runner in CI · cost dashboards · trajectory export</text></g>
+<path class="ln" d="M380 72V94" marker-end="url(#ar1)"/><path class="ln" d="M380 152V174" marker-end="url(#ar1)"/><path class="ln" d="M196 316V338" marker-end="url(#ar1)"/><path class="ln" d="M564 316V338" marker-end="url(#ar1)"/><path class="ln" d="M196 450V474" marker-end="url(#ar1)"/><path class="ln" d="M564 450V474" marker-end="url(#ar1)"/>
+</svg>
+<figcaption>Click any plane or runtime component. Arrows mean "calls". The runtime never touches the world directly and never keeps state between turns.</figcaption>
+</figure>
+
+<h2>Why these boundaries</h2>
+<table class="stack"><thead><tr><th>Boundary</th><th>What it buys</th><th>Harness that shows it</th></tr></thead><tbody>
+<tr><td>Gateway ↔ runtime</td><td>One writer per session; horizontal scaling of workers; back-pressure in one place</td><td>OpenClaw</td></tr>
+<tr><td>Runtime ↔ execution</td><td>Enforcement below the model; swap local for remote sandboxes</td><td>Codex, Hermes backends, DeepSeek seams</td></tr>
+<tr><td>Runtime ↔ state</td><td>Crash recovery, resume, fork, replay, evals from real traces</td><td>DeepSeek session log, Claude Code transcripts</td></tr>
+<tr><td>Everything ↔ observability</td><td>You can only improve what you can measure per step</td><td>Hermes trajectories, Codex rollouts</td></tr>
+</tbody></table>
+<p>Anthropic's guidance on long-running agents reaches the same structure from the other direction: an initializer that sets up the environment and progress files, then incremental sessions that read state, make one unit of progress, and leave clean artifacts for the next<span class="cite" data-r="1"></span><span class="cite" data-r="2"></span>.</p>
+
+<h2>One request across the planes</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 420" role="img" aria-label="Sequence diagram of one tool-using turn across gateway, runtime, model, policy, sandbox and log">
+<defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<text class="h" x="70" y="24" text-anchor="middle">Gateway</text><text class="h" x="200" y="24" text-anchor="middle">Runtime</text><text class="h" x="330" y="24" text-anchor="middle">Model</text><text class="h" x="460" y="24" text-anchor="middle">Policy</text><text class="h" x="580" y="24" text-anchor="middle">Sandbox</text><text class="h" x="700" y="24" text-anchor="middle">Event log</text>
+<path class="ln dash" d="M70 32V410"/><path class="ln dash" d="M200 32V410"/><path class="ln dash" d="M330 32V410"/><path class="ln dash" d="M460 32V410"/><path class="ln dash" d="M580 32V410"/><path class="ln dash" d="M700 32V410"/>
+<path class="ln" d="M70 56H196" marker-end="url(#ar2)"/><text class="sm" x="80" y="50">turn(session, input)</text>
+<path class="ln" d="M200 80H696" marker-end="url(#ar2)"/><text class="sm" x="380" y="74">append turn_start; read history</text>
+<path class="ln" d="M200 110H326" marker-end="url(#ar2)"/><text class="sm" x="210" y="104">context (cached prefix)</text>
+<path class="ln" d="M330 138H204" marker-end="url(#ar2)"/><text class="sm" x="214" y="132">tool_use: bash pytest</text>
+<path class="ln" d="M200 166H696" marker-end="url(#ar2)"/><text class="sm" x="380" y="160">append assistant + usage</text>
+<path class="ln" d="M200 194H456" marker-end="url(#ar2)"/><text class="sm" x="300" y="188">decide(call)</text>
+<path class="ln" d="M460 218H204" marker-end="url(#ar2)"/><text class="sm" x="300" y="212">allow (rule pytest*)</text>
+<path class="ln" d="M200 246H576" marker-end="url(#ar2)"/><text class="sm" x="360" y="240">run in session box</text>
+<path class="ln" d="M580 274H204" marker-end="url(#ar2)"/><text class="sm" x="360" y="268">exit 1, 9k output</text>
+<path class="ln" d="M200 302H696" marker-end="url(#ar2)"/><text class="sm" x="380" y="296">append result (blob ref, 8k view)</text>
+<path class="ln" d="M200 330H326" marker-end="url(#ar2)"/><text class="sm" x="210" y="324">next step…</text>
+<path class="ln" d="M330 358H204" marker-end="url(#ar2)"/><text class="sm" x="214" y="352">"fixed; tests pass"</text>
+<path class="ln" d="M200 386H66" marker-end="url(#ar2)"/><text class="sm" x="80" y="380">stream reply; turn_end logged</text>
+</svg>
+<figcaption>Everything the model saw, and everything that happened, is in the log before the next step begins. A crash at any arrow is recoverable from the log.</figcaption>
+</figure>
+
+<h2>The planes as code</h2>
+<p><code>planes.py</code> expresses each plane as a Python <code>Protocol</code> with a toy implementation, and runs one turn through them. The point is the shape: <code>run_turn</code> receives every plane as an argument, keeps nothing between calls, and rebuilds the message list from the log on every step.</p>
+<pre data-lang="python" data-file="planes.py"><code>&quot;&quot;&quot;Reference architecture as code: six planes behind narrow interfaces.
+
+Each plane is a Protocol. The runtime holds no state between turns: it reads the
+event log, asks the execution plane to act, and appends everything it does.
+Run: python planes.py
+&quot;&quot;&quot;
+from __future__ import annotations
+import json, time, uuid
+from dataclasses import dataclass, field
+from typing import Protocol, Iterator
+
+
+# ---- State plane: the only source of truth ---------------------------------
+class EventLog(Protocol):
+    def append(self, session: str, kind: str, data: dict) -&gt; None: ...
+    def read(self, session: str) -&gt; list[dict]: ...
+
+class MemoryLog:
+    def __init__(self): self.rows: list[dict] = []
+    def append(self, session, kind, data):
+        self.rows.append({&quot;s&quot;: session, &quot;t&quot;: time.time(), &quot;kind&quot;: kind, **data})
+    def read(self, session):
+        return [r for r in self.rows if r[&quot;s&quot;] == session]
+
+
+# ---- Execution plane: the only thing that touches the world -----------------
+class Executor(Protocol):
+    def run(self, session: str, cmd: str) -&gt; tuple[int, str]: ...
+
+class FakeSandbox:
+    def run(self, session, cmd):
+        return (0, &quot;3 passed&quot;) if &quot;pytest&quot; in cmd else (127, f&quot;{cmd}: not found&quot;)
+
+
+# ---- Policy: decided below the model -----------------------------------------
+@dataclass
+class Policy:
+    allow: tuple = (&quot;pytest*&quot;, &quot;ls*&quot;, &quot;cat *&quot;)
+    def decide(self, cmd: str) -&gt; str:
+        import fnmatch
+        if any(x in cmd for x in (&quot;rm -rf&quot;, &quot;curl &quot;, &quot;ssh &quot;)): return &quot;deny&quot;
+        return &quot;allow&quot; if any(fnmatch.fnmatch(cmd, p) for p in self.allow) else &quot;ask&quot;
+
+
+# ---- Model adapter: one interface over providers ----------------------------
+class Model(Protocol):
+    def stream(self, messages: list[dict]) -&gt; Iterator[dict]: ...
+
+class ScriptedModel:
+    &quot;&quot;&quot;Asks to run the tests once, then answers.&quot;&quot;&quot;
+    def stream(self, messages):
+        if not any(m[&quot;role&quot;] == &quot;tool&quot; for m in messages):
+            yield {&quot;type&quot;: &quot;tool_use&quot;, &quot;id&quot;: &quot;t1&quot;, &quot;cmd&quot;: &quot;pytest -q&quot;}
+        else:
+            yield {&quot;type&quot;: &quot;text&quot;, &quot;text&quot;: &quot;Tests pass.&quot;}
+
+
+# ---- Agent runtime: stateless, one call per turn ---------------------------
+def history(log: EventLog, session: str) -&gt; list[dict]:
+    &quot;&quot;&quot;The messages array is a view computed from the log.&quot;&quot;&quot;
+    out = []
+    for e in log.read(session):
+        if e[&quot;kind&quot;] == &quot;user&quot;: out.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: e[&quot;text&quot;]})
+        if e[&quot;kind&quot;] == &quot;assistant&quot;: out.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: e[&quot;text&quot;]})
+        if e[&quot;kind&quot;] == &quot;tool_result&quot;: out.append({&quot;role&quot;: &quot;tool&quot;, &quot;content&quot;: e[&quot;out&quot;]})
+    return out
+
+def run_turn(session, text, *, log: EventLog, model: Model, ex: Executor, policy: Policy):
+    log.append(session, &quot;user&quot;, {&quot;text&quot;: text})
+    for step in range(10):
+        for ev in model.stream(history(log, session)):
+            if ev[&quot;type&quot;] == &quot;text&quot;:
+                log.append(session, &quot;assistant&quot;, {&quot;text&quot;: ev[&quot;text&quot;]})
+                log.append(session, &quot;turn_end&quot;, {&quot;steps&quot;: step + 1})
+                return ev[&quot;text&quot;]
+            verdict = policy.decide(ev[&quot;cmd&quot;])
+            log.append(session, &quot;assistant&quot;, {&quot;text&quot;: f&quot;[tool_use {ev[&#x27;cmd&#x27;]}]&quot;})
+            log.append(session, &quot;policy&quot;, {&quot;cmd&quot;: ev[&quot;cmd&quot;], &quot;verdict&quot;: verdict})
+            code, out = ex.run(session, ev[&quot;cmd&quot;]) if verdict == &quot;allow&quot; else (1, f&quot;blocked: {verdict}&quot;)
+            log.append(session, &quot;tool_result&quot;, {&quot;id&quot;: ev[&quot;id&quot;], &quot;code&quot;: code, &quot;out&quot;: out})
+    log.append(session, &quot;turn_end&quot;, {&quot;steps&quot;: 10, &quot;reason&quot;: &quot;cap&quot;})
+
+
+# ---- Gateway: one writer per session --------------------------------------
+@dataclass
+class Gateway:
+    log: EventLog
+    busy: set = field(default_factory=set)
+    def submit(self, session, text, **planes):
+        if session in self.busy:
+            return &quot;queued&quot;          # a real gateway keeps a per-session queue
+        self.busy.add(session)
+        try:
+            return run_turn(session, text, log=self.log, **planes)
+        finally:
+            self.busy.discard(session)
+
+
+if __name__ == &quot;__main__&quot;:
+    log = MemoryLog()
+    gw = Gateway(log)
+    sid = &quot;agent:main:cli:&quot; + uuid.uuid4().hex[:6]
+    reply = gw.submit(sid, &quot;run the tests&quot;, model=ScriptedModel(), ex=FakeSandbox(), policy=Policy())
+    print(&quot;reply:&quot;, reply)
+    for e in log.read(sid):
+        print(f&quot;  {e[&#x27;kind&#x27;]:&lt;12}&quot;, json.dumps({k: v for k, v in e.items() if k not in (&#x27;s&#x27;, &#x27;t&#x27;, &#x27;kind&#x27;)}))
+    print(&quot;rebuilt history has&quot;, len(history(log, sid)), &quot;messages; runtime kept no state&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>reply: Tests pass.
+  user         {"text": "run the tests"}
+  assistant    {"text": "[tool_use pytest -q]"}
+  policy       {"cmd": "pytest -q", "verdict": "allow"}
+  tool_result  {"id": "t1", "code": 0, "out": "3 passed"}
+  assistant    {"text": "Tests pass."}
+  turn_end     {"steps": 2}
+rebuilt history has 4 messages; runtime kept no state</code></pre>
+<p>Swapping <code>FakeSandbox</code> for a bubblewrap executor, <code>MemoryLog</code> for Postgres, or <code>ScriptedModel</code> for a provider adapter changes nothing in <code>run_turn</code>. That is the property DeepSeek Harness gets from its capability seams<span class="cite" data-r="3"></span>.</p>
+
+<h2>Non-negotiable invariants</h2>
+<ol class="walk">
+<li><b>Model-visible means logged.</b> If it went into a prompt, it can be rebuilt from the event log, including compaction, permission changes and model switches.</li>
+<li><b>Enforcement lives below the model.</b> Every limit is a sandbox, proxy, allowlist or policy check, never only a sentence in a prompt.</li>
+<li><b>One writer per session.</b> A serial queue per session key; parallelism across sessions.</li>
+<li><b>Append, never edit, the prompt prefix.</b> Configuration changes arrive as new items<span class="cite" data-r="4"></span>.</li>
+<li><b>Every tool result has a budget</b> and a handle to the full output.</li>
+<li><b>Every exit leaves a valid history.</b> No dangling tool calls.</li>
+<li><b>Fail closed.</b> If the policy or sandbox service is missing, side-effecting tools are unavailable.</li>
+<li><b>Every fixed failure becomes an eval.</b></li>
+</ol>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Anthropic. <a href="https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents">Effective harnesses for long-running agents</a>. 2025.</li>
+<li>Anthropic. <a href="https://anthropic.com/engineering/harness-design-long-running-apps">Harness design for long-running application development</a>. 2026.</li>
+<li>DeepSeek. <a href="https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/HEAD/README.md">DeepSeek Harness README</a>. 2026.</li>
+<li>OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+</ol>

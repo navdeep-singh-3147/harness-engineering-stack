@@ -1,0 +1,176 @@
+<header class="ph"><div class="eb">Pi · Tools</div><h1>Pi: tools</h1>
+<p class="lead">The four default tools and the four optional ones, read from <code>coding-agent/src/core/tools/</code> at commit 64dec65: the exact schemas and descriptions the model sees, how output is truncated and where the rest goes, how the edit tool matches text (exactly, then fuzzily) and preserves line endings, how bash kills runaway process trees, and how each tool's backend can be swapped. Includes a runnable port of the edit semantics.</p>
+<div class="meta"><span>Runnable: pi_edit.py</span></div></header>
+
+<p>Pi's tool set is its most deliberate design decision: a coding agent needs to read, write, edit and run commands, and the launch post argued that everything else is optional<span class="cite" data-r="1"></span>. What the launch post does not show is how much engineering sits inside those four tools. Most "my agent corrupted a file" and "my agent hung" bugs in other harnesses are solved here, quietly, in a few hundred lines each.</p>
+<blockquote><ol>
+<li><b>The tool set</b>: defaults, optional tools, and what each contributes to the system prompt</li>
+<li><b>Output limits</b>: head for files, tail for commands, a file for the rest</li>
+<li><b>edit</b>: multiple edits, uniqueness, fuzzy matching, line endings</li>
+<li><b>bash</b>: process trees, timeouts, abort</li>
+<li><b>grep and find</b>: ripgrep, .gitignore, remote override</li>
+<li><b>Pluggable operations</b>, concurrency, and what to copy</li>
+</ol></blockquote>
+
+<h2>The tool set</h2>
+<p>The default selection is <code>read</code>, <code>bash</code>, <code>edit</code>, <code>write</code>. <code>grep</code>, <code>find</code>, <code>ls</code> and <code>powershell</code> exist but are off by default; when they are off, the system prompt rules tell the model to use bash for listing and searching<span class="cite" data-r="2"></span>. Each tool contributes two things to the system prompt besides its schema: a one-line <b>snippet</b> for the tool list, and optional <b>guidelines</b> for the rules section<span class="cite" data-r="3"></span>.</p>
+<table class="stack"><thead><tr><th>Tool</th><th>Snippet (in the prompt)</th><th>Guideline (in the rules)</th></tr></thead><tbody>
+<tr><td><code>read</code></td><td>Read file contents</td><td>Use read to examine files instead of cat or sed.</td></tr>
+<tr><td><code>bash</code></td><td>Execute bash commands (ls, grep, find, etc.)</td><td>You can inspect PI_* environment variables for current model and session details.</td></tr>
+<tr><td><code>edit</code></td><td>Make precise file edits with exact text replacement, including multiple disjoint edits in one call</td><td>Use edit for targeted changes. Batch changes to one file in a single call. Each edits[].oldText must exactly and uniquely match the original file…</td></tr>
+<tr><td><code>write</code></td><td>Create or overwrite files</td><td>Use write only for new files or complete rewrites.</td></tr>
+<tr><td><code>grep</code></td><td>Search file contents for patterns (respects .gitignore)</td><td>none</td></tr>
+<tr><td><code>find</code></td><td>Find files by glob pattern (respects .gitignore)</td><td>none</td></tr>
+<tr><td><code>ls</code></td><td>List directory contents</td><td>none</td></tr>
+</tbody></table>
+<p>The snippet and guideline mechanism is worth copying by itself. A tool's usage rules live with the tool, so adding or removing a tool changes the system prompt consistently, and the deduplicated rules list never mentions a tool that is not loaded.</p>
+
+<h2>Output limits</h2>
+<p>All output-producing tools share <code>truncate.ts</code>: a limit of 2,000 lines or 50 KB, whichever comes first<span class="cite" data-r="4"></span>. The two most important tools apply it in opposite directions, and the descriptions tell the model so<span class="cite" data-r="3"></span>:</p>
+<ul>
+<li><b>read keeps the head.</b> "For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete." When it truncates, the result ends with the line range shown and the exact <code>offset</code> to continue from. A single line longer than the byte limit gets a ready-made <code>sed … | head -c</code> command as the suggested workaround.</li>
+<li><b>bash keeps the tail.</b> "Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file." The end of a command's output is where errors and summaries live. The full output stays on disk, and the result tells the model where.</li>
+</ul>
+<p>The output accumulator behind bash keeps a rolling tail in memory while the command runs and opens a temporary file only when the full output will not fit<span class="cite" data-r="5"></span>, so a command that prints gigabytes cannot exhaust the harness's memory. That is the "budget plus a handle" pattern from the <a href="#tools">Tools</a> primitive page, done without any special tool: the model reads the full file with <code>read</code> or <code>grep</code> if it needs to.</p>
+
+<h2>edit</h2>
+<p>The edit tool takes a path and an array of <code>{oldText, newText}</code> pairs. The schema descriptions are the contract<span class="cite" data-r="3"></span>: each <code>oldText</code> must be unique in the original file and must not overlap another; edits are matched against the <b>original</b> file, not applied incrementally; nearby changes should be merged into one edit rather than overlapping. Batching several disjoint changes to one file into one call saves turns and avoids the classic incremental-edit bug, where the second edit's anchor text was changed by the first.</p>
+<h3>Matching: exact, then fuzzy</h3>
+<p><code>edit-diff.ts</code> tries an exact match first. If that fails, it tries a fuzzy match in a normalized view of both texts: Unicode NFKC normalization, trailing whitespace stripped from each line, curly quotes turned into straight ones, the various Unicode dashes and minus signs turned into a hyphen, and special spaces (non-breaking, thin, ideographic) turned into ordinary spaces<span class="cite" data-r="6"></span>. These are exactly the differences between what a model types and what is in a file. A model writes <code>"auth: "</code>; the file contains <code>“auth: ”</code>; without normalization the edit fails and the model wastes a turn, or worse, rewrites the whole file.</p>
+<h3>Errors that teach</h3>
+<p>Failures return messages the model can act on, for example "Found 2 occurrences of edits[0] in auth.py. Each oldText must be unique. Please provide more context to make it unique." An edit that produces identical content is an error too ("No changes made… This might indicate an issue with special characters or the text not existing as expected"), because a no-op edit almost always means the model is confused about the file's contents<span class="cite" data-r="6"></span>.</p>
+<h3>Line endings</h3>
+<p>Matching happens on an LF-normalized view, but the result is written back with the file's own line endings. The code maps offsets in the normalized text back to the original by counting the CRLF pairs before each offset, and handles the edge case where a kept carriage return and an inserted line feed would merge into one line break<span class="cite" data-r="6"></span>. Editors that silently convert a Windows file to LF produce whole-file diffs that reviewers hate; Pi's diff contains only the lines that changed. When a fuzzy match is used, Pi rewrites only the affected lines from the normalized view and keeps every other line byte-for-byte<span class="cite" data-r="6"></span>.</p>
+<h3>The semantics in Python</h3>
+<p><code>pi_edit.py</code> ports the rules: original-file matching, uniqueness, overlap detection, exact-then-fuzzy matching, CRLF preservation, and the no-op error.</p>
+<pre data-lang="python" data-file="pi_edit.py"><code>&quot;&quot;&quot;Pi&#x27;s edit tool semantics, ported from coding-agent/src/core/tools/edit.ts and edit-diff.ts.
+
+  * edits[] are matched against the ORIGINAL file, not incrementally
+  * each oldText must occur exactly once; overlapping edits are rejected
+  * exact match first; if that fails, a fuzzy match in a normalized view:
+    NFKC, trailing whitespace stripped per line, smart quotes -&gt; ASCII,
+    Unicode dashes -&gt; &#x27;-&#x27;, special spaces -&gt; &#x27; &#x27;
+  * CRLF files stay CRLF: matching happens on an LF view, the result is
+    written back with the file&#x27;s own line endings
+  * an edit that changes nothing is an error (it usually means a mismatch)
+Run: python pi_edit.py
+&quot;&quot;&quot;
+import re, unicodedata
+
+def to_lf(t): return t.replace(&quot;\r\n&quot;, &quot;\n&quot;).replace(&quot;\r&quot;, &quot;\n&quot;)
+
+def fuzzy(t):
+    t = unicodedata.normalize(&quot;NFKC&quot;, t)
+    t = &quot;\n&quot;.join(l.rstrip() for l in t.split(&quot;\n&quot;))
+    t = re.sub(&quot;[‘’‚‛]&quot;, &quot;&#x27;&quot;, t)
+    t = re.sub(&quot;[“”„‟]&quot;, &#x27;&quot;&#x27;, t)
+    t = re.sub(&quot;[‐-―−]&quot;, &quot;-&quot;, t)
+    return re.sub(&quot;[  -   　]&quot;, &quot; &quot;, t)
+
+class EditError(Exception): pass
+
+def apply_edits(path, original, edits):
+    crlf = &quot;\r\n&quot; in original
+    base = to_lf(original)
+    used_fuzzy = False
+    if not all(to_lf(e[&quot;oldText&quot;]) in base for e in edits):     # any miss -&gt; work in the fuzzy view
+        base, used_fuzzy = fuzzy(base), True
+    spans = []
+    for i, e in enumerate(edits):
+        old = fuzzy(to_lf(e[&quot;oldText&quot;])) if used_fuzzy else to_lf(e[&quot;oldText&quot;])
+        n = base.count(old)
+        if n == 0:
+            raise EditError(f&quot;Could not find edits[{i}] in {path}. The oldText must match exactly.&quot;)
+        if n &gt; 1:
+            raise EditError(f&quot;Found {n} occurrences of edits[{i}] in {path}. Each oldText must be unique. &quot;
+                            &quot;Please provide more context to make it unique.&quot;)
+        start = base.index(old)
+        spans.append((start, start + len(old), to_lf(e[&quot;newText&quot;]), i))
+    spans.sort()
+    for (s1, e1, _, i1), (s2, e2, _, i2) in zip(spans, spans[1:]):
+        if s2 &lt; e1:
+            raise EditError(f&quot;edits[{i1}] and edits[{i2}] overlap in {path}. Merge them into one edit.&quot;)
+    out, pos = [], 0
+    for s, e, new, _ in spans:
+        out.append(base[pos:s]); out.append(new); pos = e
+    out.append(base[pos:])
+    result = &quot;&quot;.join(out)
+    if result == base:
+        raise EditError(f&quot;No changes made to {path}. The replacements produced identical content.&quot;)
+    if crlf: result = result.replace(&quot;\n&quot;, &quot;\r\n&quot;)
+    return result, used_fuzzy
+
+if __name__ == &quot;__main__&quot;:
+    src = &quot;def ttl(s):\r\n    return s * 1000  \r\n\r\ndef log(msg):\r\n    print(“auth: ” + msg)\r\n&quot;
+    cases = [
+        (&quot;two disjoint edits&quot;, [{&quot;oldText&quot;: &quot;return s * 1000&quot;, &quot;newText&quot;: &quot;return s * 1_000&quot;},
+                                {&quot;oldText&quot;: &quot;def log(msg):&quot;, &quot;newText&quot;: &quot;def log(msg: str):&quot;}]),
+        (&quot;model typed ASCII quotes&quot;, [{&quot;oldText&quot;: &#x27;print(&quot;auth: &quot; + msg)&#x27;, &quot;newText&quot;: &#x27;logger.info(&quot;auth: %s&quot;, msg)&#x27;}]),
+        (&quot;ambiguous oldText&quot;, [{&quot;oldText&quot;: &quot;def &quot;, &quot;newText&quot;: &quot;async def &quot;}]),
+        (&quot;overlapping edits&quot;, [{&quot;oldText&quot;: &quot;def ttl(s):\n    return&quot;, &quot;newText&quot;: &quot;x&quot;},
+                               {&quot;oldText&quot;: &quot;return s * 1000&quot;, &quot;newText&quot;: &quot;y&quot;}]),
+        (&quot;no-op edit&quot;, [{&quot;oldText&quot;: &quot;def ttl(s):&quot;, &quot;newText&quot;: &quot;def ttl(s):&quot;}]),
+    ]
+    for label, edits in cases:
+        try:
+            out, fz = apply_edits(&quot;auth.py&quot;, src, edits)
+            print(f&quot;{label:&lt;26} ok{&#x27; (fuzzy match)&#x27; if fz else &#x27;&#x27;}; CRLF kept: {chr(13)+chr(10) in out}&quot;)
+            print(&quot;   &quot; + out.replace(&quot;\r\n&quot;, &quot;\\r\\n\n   &quot;).rstrip())
+        except EditError as e:
+            print(f&quot;{label:&lt;26} error: {e}&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>two disjoint edits         ok; CRLF kept: True
+   def ttl(s):\r\n
+       return s * 1_000  \r\n
+   \r\n
+   def log(msg: str):\r\n
+       print(“auth: ” + msg)\r\n
+model typed ASCII quotes   ok (fuzzy match); CRLF kept: True
+   def ttl(s):\r\n
+       return s * 1000\r\n
+   \r\n
+   def log(msg):\r\n
+       logger.info(&quot;auth: %s&quot;, msg)\r\n
+ambiguous oldText          error: Found 2 occurrences of edits[0] in auth.py. Each oldText must be unique. Please provide more context to make it unique.
+overlapping edits          error: edits[0] and edits[1] overlap in auth.py. Merge them into one edit.
+no-op edit                 error: No changes made to auth.py. The replacements produced identical content.</code></pre>
+<p>The second case is the interesting one: the model typed straight quotes, the file has curly ones, and the fuzzy path finds the match. Notice a simplification in the port: it normalizes the whole file in the fuzzy case, so the trailing spaces on line 2 disappear. Pi does not do that; it rewrites only the lines that contain a replacement and keeps all others exactly as they were. If you build your own edit tool, that is the detail to get right.</p>
+
+<h2>bash</h2>
+<ul>
+<li><b>A fresh process per call</b>, in the working directory, with an optional timeout in seconds and <b>no default timeout</b>; the description says so, which is how the model knows to set one for long-running commands<span class="cite" data-r="3"></span>.</li>
+<li><b>Process trees.</b> Commands are spawned detached (on Unix) in their own process group, and timeouts and aborts kill the whole tree, not just the shell<span class="cite" data-r="7"></span>. Without this, <code>npm test</code> killed by a timeout leaves its child test runner holding a port. The lower-level executor sends SIGTERM and escalates to SIGKILL, and reports a signal-terminated command with exit code 128 plus the signal number (143 for SIGTERM)<span class="cite" data-r="8"></span>.</li>
+<li><b>Not waiting on orphans.</b> A comment notes that the tool does not wait on stdio handles inherited by detached descendants, so a command that starts a background server does not hang the agent<span class="cite" data-r="8"></span>.</li>
+</ul>
+
+<h2>grep and find</h2>
+<p>Both respect <code>.gitignore</code>. grep always runs a local ripgrep binary, downloading it if it is missing, and parses ripgrep's JSON output, decoding non-UTF-8 paths and lines that ripgrep sends base64-encoded<span class="cite" data-r="9"></span>. The source comment states the extension point plainly: to search a remote system, override the tool's <code>execute()</code><span class="cite" data-r="9"></span>.</p>
+
+<h2>Pluggable operations</h2>
+<p>File tools take an <code>operations</code> object (the edit tool's default is <code>defaultEditOperations</code>), so the same tool definition, schema and prompt text can run against the local disk, a container or a remote machine<span class="cite" data-r="3"></span>. This is a smaller version of Hermes's terminal backends and DeepSeek Harness's capability seams: keep what the model sees fixed, make where it runs swappable.</p>
+<p>Two concurrency rules round it out, both covered on the <a href="#pi-loop">agent loop</a> page: a tool can declare <code>executionMode: "sequential"</code> to serialize its batch, and file mutations targeting the same real path are queued so two edits to one file can never interleave<span class="cite" data-r="10"></span>.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Tools carry their own prompt snippet and guidelines.</li>
+<li>Head-truncate files with a continuation offset; tail-truncate commands and save the full output.</li>
+<li>Multi-edit against the original file; unique, non-overlapping anchors; error on no-ops.</li>
+<li>Exact match first, then a narrow, documented fuzzy normalization; rewrite only the affected lines.</li>
+<li>Preserve line endings.</li>
+<li>Kill process trees; do not wait on orphaned stdio; report signals as 128 + n.</li>
+<li>Swappable operations behind fixed tool definitions.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/system-prompt.ts">pi-mono: coding-agent/src/core/system-prompt.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent/src/core/tools">pi-mono: coding-agent/src/core/tools/</a> (<code>read.ts</code>, <code>bash.ts</code>, <code>edit.ts</code>, <code>write.ts</code>, <code>grep.ts</code>, <code>find.ts</code>, <code>ls.ts</code>), commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/truncate.ts">pi-mono: tools/truncate.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/output-accumulator.ts">pi-mono: tools/output-accumulator.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/edit-diff.ts">pi-mono: tools/edit-diff.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/bash.ts">pi-mono: tools/bash.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/exec.ts">pi-mono: core/exec.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/grep.ts">pi-mono: tools/grep.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/file-mutation-queue.ts">pi-mono: tools/file-mutation-queue.ts</a>, commit 64dec65.</li>
+</ol>

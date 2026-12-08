@@ -1,0 +1,147 @@
+<header class="ph"><div class="eb">OpenCode · Tools</div><h1>OpenCode: tools</h1>
+<p class="lead">OpenCode's tool contract separates three values a tool returns, gives every call a durable identity, scopes registrations so plugins can overlay tools cleanly, and runs one fixed pipeline per call: resolve, repair and decode input, execute, encode output, normalize and bound content, run hooks. This page covers that contract from <code>specs/v2/tools.md</code>, the built-in tools in <code>core/src/tool/plugin/</code>, and the input-repair plugin, at commit 87b75a22.</p>
+<div class="meta"><span>Runnable: oc_tools.py</span></div></header>
+
+<p>The tools spec is short, precise and ends with a list of laws. It is the clearest statement in any of these harnesses of what a tool call is.</p>
+<blockquote><ol>
+<li><b>Three values</b>: output, content, metadata</li>
+<li><b>Durable identity</b> and the invocation context</li>
+<li><b>Scoped registration</b></li>
+<li><b>The per-call pipeline</b> and output bounding</li>
+<li><b>Failures versus interruptions</b></li>
+<li><b>The built-in tools</b>, the shell's background mode, and input repair</li>
+<li><b>A runnable model</b> and the laws</li>
+</ol></blockquote>
+
+<h2>Three values</h2>
+<p>A tool is declared with <code>Tool.make({ description, input, output, execute })</code>, and one response may carry three things<span class="cite" data-r="1"></span>:</p>
+<table class="stack"><thead><tr><th>Value</th><th>Who sees it</th><th>Stored?</th></tr></thead><tbody>
+<tr><td><code>output</code></td><td>Code Mode scripts: the schema-validated machine value</td><td>No, ephemeral</td></tr>
+<tr><td><code>content</code></td><td>The model</td><td>Yes, durably</td></tr>
+<tr><td><code>metadata</code></td><td>The UI: compact JSON</td><td>Yes, validated; dropped with a warning if invalid or oversized</td></tr>
+</tbody></table>
+<p>Pi splits results into two (model content and UI details); OpenCode adds the third because of Code Mode: a script needs a typed value to compute with, the model needs readable text, and those are different things. A tool without a declared output must return non-empty content<span class="cite" data-r="1"></span>.</p>
+
+<h2>Durable identity</h2>
+<p>Every local tool receives the same context: session ID, agent, the durable ID of the assistant message containing the call, the call ID, and a progress callback. The runner supplies it; the registry does not infer it. Raw provider input and domain services are deliberately not in the context<span class="cite" data-r="1"></span>. Tool-call IDs are only unique within a step, so durable tool events also carry the assistant message ID<span class="cite" data-r="2"></span>.</p>
+
+<h2>Scoped registration</h2>
+<p>Tools are named when registered, and names are normalized (unsupported characters become underscores; <code>execute</code> is reserved for Code Mode). Within one placement, the latest active registration for a name wins, closing a registration removes only that one, and closing the winner reveals the next-latest<span class="cite" data-r="1"></span>. That makes plugins safe to load and unload: a plugin can override <code>read</code> for a while and the built-in comes back when the plugin's scope closes. Each model request captures the effective registration for every advertised name, so a registration change mid-step affects only later requests<span class="cite" data-r="1"></span>.</p>
+<p>Built-in tools use the same constructor as plugins, but capture trusted services. The spec's example shows the pattern: the grep tool resolves its root through the filesystem service and calls <code>permission.assert</code> with an action (<code>grep</code>), the resources (the pattern), and metadata, before searching<span class="cite" data-r="1"></span>. Trusted tools formulate and sequence their own permission requests; the registry does not inject a generic check<span class="cite" data-r="1"></span>. See <a href="#opencode-permissions">Permissions</a>.</p>
+
+<h2>The per-call pipeline</h2>
+<ol class="walk">
+<li>Resolve the registration captured for this request.</li>
+<li>Decode the provider's input with the tool's input schema; invalid input never executes the tool.</li>
+<li>Execute with the runner-supplied context.</li>
+<li>Encode the output with the output schema; invalid output never produces a success.</li>
+<li>Normalize the response into non-empty model content and optional metadata.</li>
+<li>Bound the content: only text is measured; the default cut keeps the head and the tail with an omission marker in the middle; oversized text is kept in managed storage and replaced by a preview, and if retention fails the call fails rather than publishing a lossy success.</li>
+<li>Run <code>execute.after</code> hooks on the canonical outcome; changed content is normalized and bounded again.</li>
+<li>Return one outcome to the runner for durable publication.</li>
+</ol>
+<p>The steps are from the spec<span class="cite" data-r="1"></span>. Note the bounding choice: head plus tail, unlike Pi's head-only for files and tail-only for commands. Head plus tail is the safe generic choice when the registry does not know what kind of output it is; producers that know better (the shell spooling output to a file) apply their own limits first, and the spec requires them to report their own losses accurately<span class="cite" data-r="1"></span>.</p>
+
+<h2>Failures versus interruptions</h2>
+<p>The spec distinguishes four outcomes<span class="cite" data-r="1"></span>: a <code>ToolFailure</code> is an expected, model-visible failure; an interruption cancels the call and is <i>not</i> a tool result; unexpected errors follow the runner's operational policy; unknown and invalid calls become explicit model-visible errors without executing anything. Its rule against "broad cause-catching around <code>execute</code>", which would swallow interruptions and defects, prevents a common bug: a cancelled tool reported to the model as "failed", which the model then retries.</p>
+
+<h2>The built-in tools</h2>
+<p>Built-ins include read, write, edit, patch, glob, grep, shell, todo, question, skill, subagent, web fetch and search, plus MCP resources and Code Mode<span class="cite" data-r="3"></span>. Three details:</p>
+<ul>
+<li><b>Shell has a background mode.</b> The default timeout is two minutes, and "commands still running after their timeout move to the background"; background commands return immediately and the agent is notified when they complete ("DO NOT poll for completion"). The description also tells the model to set the working directory through a parameter rather than <code>cd</code>, and that large output is saved to a file with a truncated preview<span class="cite" data-r="4"></span>. Completion notices arrive as <code>&lt;background-result&gt;</code> input, which the system prompt teaches the model to recognize (see <a href="#opencode-prompt">Prompts</a>).</li>
+<li><b>Edit replaces one exact occurrence</b> of <code>oldString</code>, or every occurrence with <code>replaceAll</code>; the strings must differ<span class="cite" data-r="5"></span>. Edits and writes outside the project ask for <code>external_directory</code> permission before the edit permission<span class="cite" data-r="5"></span>.</li>
+<li><b>Read</b> reads files or directories, with a line limit that defaults to and is capped at 2,000<span class="cite" data-r="3"></span>.</li>
+</ul>
+<h3>Input repair</h3>
+<p>Models make predictable mistakes in tool arguments, and models trained on other harnesses call tools by the other harnesses' names. A plugin repairs both before execution, only where the schema makes the fix unambiguous: a stringified object becomes an object; <code>"20"</code> becomes <code>20</code> for an integer field; <code>"false"</code> becomes <code>false</code>; extra keys are dropped from a closed object; null placeholders for optional fields are removed. And <code>bash</code> or <code>Bash</code> is mapped to <code>shell</code> when no tool has that name<span class="cite" data-r="6"></span>. A tool call that would have failed validation and cost a turn now runs.</p>
+
+<h2>A runnable model</h2>
+<p><code>oc_tools.py</code> models aliasing, schema-guided repair, validation that never executes invalid calls, per-call rejection of unknown tools, and head-plus-tail bounding with the full text kept.</p>
+<pre data-lang="python" data-file="oc_tools.py"><code>&quot;&quot;&quot;OpenCode v2 tool registry, modelled from specs/v2/tools.md and
+core/src/plugin/tool-input-repair.ts.
+
+A tool response has up to three values:
+  output    schema-validated machine value (what Code Mode scripts receive)
+  content   the model-facing value, stored durably
+  metadata  small JSON for the UI (dropped, with a warning, if invalid or too big)
+The registry, per call: resolve the registration captured for this request -&gt;
+repair and decode input -&gt; execute -&gt; encode output -&gt; normalize content -&gt;
+bound content (head + tail with an omission marker in the middle; the full text
+kept in managed storage) -&gt; run execute.after hooks -&gt; return one outcome.
+Input repair fixes only what the schema makes unambiguous (&quot;20&quot; -&gt; 20 for an
+integer field, a stringified object -&gt; object) and maps tool names models carry
+over from other harnesses (&quot;bash&quot; -&gt; &quot;shell&quot;) when no tool has that name.
+Run: python oc_tools.py
+&quot;&quot;&quot;
+import json
+
+ALIASES = {&quot;bash&quot;: &quot;shell&quot;, &quot;Bash&quot;: &quot;shell&quot;}
+LIMIT = 120                      # tiny, so the demo shows bounding
+
+def repair(inp, schema):
+    if isinstance(inp, str):
+        try: inp = json.loads(inp)
+        except ValueError: return inp
+    out = {}
+    for k, v in inp.items():
+        t = schema.get(k)
+        t = t.rstrip(&quot;?&quot;) if t else t
+        if t is None: continue                                     # closed object: drop unknown keys
+        if t == &quot;int&quot; and isinstance(v, str) and v.lstrip(&quot;-&quot;).isdigit(): v = int(v)
+        if t == &quot;bool&quot; and v in (&quot;true&quot;, &quot;false&quot;): v = v == &quot;true&quot;
+        out[k] = v
+    return out
+
+def bound(text, store):
+    if len(text) &lt;= LIMIT: return text
+    store.append(text)                                             # full text retained
+    head, tail = text[:LIMIT // 2], text[-LIMIT // 2:]
+    return f&quot;{head}\n…{len(text) - LIMIT} chars truncated (full output: managed/{len(store)})…\n{tail}&quot;
+
+class Registry:
+    def __init__(self): self.tools, self.store = {}, []
+    def register(self, name, schema, execute): self.tools[name] = (schema, execute)
+    def call(self, name, raw_input, after=()):
+        name = name if name in self.tools else ALIASES.get(name, name)
+        if name not in self.tools:
+            return {&quot;error&quot;: f&quot;Unknown tool {name}&quot;}               # per-call rejection
+        schema, execute = self.tools[name]
+        inp = repair(raw_input, schema)
+        missing = [k for k, t in schema.items() if not t.endswith(&quot;?&quot;) and k not in inp]
+        if missing: return {&quot;error&quot;: f&quot;Invalid input: missing {missing}&quot;}   # never executes
+        resp = execute(inp)
+        outcome = {&quot;tool&quot;: name, &quot;input&quot;: inp, &quot;content&quot;: bound(resp[&quot;content&quot;], self.store),
+                   &quot;output&quot;: resp.get(&quot;output&quot;), &quot;metadata&quot;: resp.get(&quot;metadata&quot;)}
+        for hook in after: outcome = hook(outcome)
+        return outcome
+
+if __name__ == &quot;__main__&quot;:
+    r = Registry()
+    r.register(&quot;shell&quot;, {&quot;command&quot;: &quot;str&quot;, &quot;timeout&quot;: &quot;int?&quot;},
+               lambda i: {&quot;content&quot;: &quot;PASSED &quot; * 40, &quot;metadata&quot;: {&quot;exit&quot;: 0}})
+    r.register(&quot;read&quot;, {&quot;path&quot;: &quot;str&quot;, &quot;limit&quot;: &quot;int?&quot;},
+               lambda i: {&quot;content&quot;: f&quot;&lt;{i[&#x27;path&#x27;]} first {i.get(&#x27;limit&#x27;, 2000)} lines&gt;&quot;,
+                          &quot;output&quot;: {&quot;lines&quot;: i.get(&quot;limit&quot;, 2000)}})
+    print(r.call(&quot;Bash&quot;, {&quot;command&quot;: &quot;pytest -q&quot;, &quot;timeout&quot;: &quot;60000&quot;, &quot;verbose&quot;: True}))
+    print(r.call(&quot;read&quot;, &#x27;{&quot;path&quot;: &quot;auth.py&quot;, &quot;limit&quot;: &quot;20&quot;}&#x27;))
+    print(r.call(&quot;read&quot;, {&quot;limit&quot;: 5}))
+    print(r.call(&quot;delete_everything&quot;, {}))
+</code></pre>
+<pre data-lang="text" data-file="output"><code>{&#x27;tool&#x27;: &#x27;shell&#x27;, &#x27;input&#x27;: {&#x27;command&#x27;: &#x27;pytest -q&#x27;, &#x27;timeout&#x27;: 60000}, &#x27;content&#x27;: &#x27;PASSED PASSED PASSED PASSED PASSED PASSED PASSED PASSED PASS\n…160 chars truncated (full output: managed/1)…\nSED PASSED PASSED PASSED PASSED PASSED PASSED PASSED PASSED &#x27;, &#x27;output&#x27;: None, &#x27;metadata&#x27;: {&#x27;exit&#x27;: 0}}
+{&#x27;tool&#x27;: &#x27;read&#x27;, &#x27;input&#x27;: {&#x27;path&#x27;: &#x27;auth.py&#x27;, &#x27;limit&#x27;: 20}, &#x27;content&#x27;: &#x27;&lt;auth.py first 20 lines&gt;&#x27;, &#x27;output&#x27;: {&#x27;lines&#x27;: 20}, &#x27;metadata&#x27;: None}
+{&#x27;error&#x27;: &quot;Invalid input: missing [&#x27;path&#x27;]&quot;}
+{&#x27;error&#x27;: &#x27;Unknown tool delete_everything&#x27;}</code></pre>
+<p>The first call used the name <code>Bash</code>, a string timeout and an unknown key; it was mapped, repaired and run, and its long output was cut in the middle with a pointer to the stored copy. The second passed its arguments as a JSON string. The third and fourth fail individually without executing anything.</p>
+
+<h2>The laws</h2>
+<p>The spec closes with laws worth adopting verbatim as invariants for your own harness: a tool can execute only its own <code>execute</code>; a completed call has exactly one stored model representation and a failed one exactly one error plus at most one partial snapshot; absent metadata stays absent; durable records use the exact IDs the runner supplied; closing a scope removes exactly its registration; a call executes the tool advertised in its request; rejecting one call cannot fail another; and storage policy never changes domain output<span class="cite" data-r="1"></span>.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/tools.md">sst/opencode: specs/v2/tools.md</a>, commit 87b75a22 (8 December 2026).</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/session.md">sst/opencode: specs/v2/session.md</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/tool/plugin">sst/opencode: packages/core/src/tool/plugin/</a> (read.ts and others), commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/tool/plugin/shell.ts">sst/opencode: tool/plugin/shell.ts</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/tool/plugin/edit.ts">sst/opencode: tool/plugin/edit.ts</a> and <code>write.ts</code>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/plugin/tool-input-repair.ts">sst/opencode: plugin/tool-input-repair.ts</a>, commit 87b75a22.</li>
+</ol>

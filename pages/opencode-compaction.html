@@ -1,0 +1,137 @@
+<header class="ph"><div class="eb">OpenCode · Compaction</div><h1>OpenCode: compaction</h1>
+<p class="lead">OpenCode's compaction is the most carefully engineered in any of these harnesses: a reserve sized from measured step growth, a background summary started early enough to finish before it is needed, a rule that refuses to start one when the prompt cache is about to expire, and a summary transcript that degrades in levels to fit. From <code>core/src/session/compaction.ts</code> and <code>specs/v2/session.md</code> at commit 87b75a22.</p>
+<div class="meta"><span>Runnable: oc_compaction.py</span></div></header>
+
+<p>Every harness on this site compacts. What makes OpenCode's version worth a page is that each constant comes with a comment explaining the measurement behind it. Reading the file is a lesson in turning compaction from a heuristic into an engineered system.</p>
+<blockquote><ol>
+<li><b>The ceiling</b> and where the reserve comes from</li>
+<li><b>Background precompute</b> and its lead time</li>
+<li><b>The cache rule</b>: when not to precompute</li>
+<li><b>The summary transcript</b> and its shrink levels</li>
+<li><b>The summary template</b> and its rules</li>
+<li><b>How compaction rewrites history</b></li>
+<li><b>A runnable model</b></li>
+</ol></blockquote>
+
+<h2>The ceiling</h2>
+<p>Compaction triggers when the context would cross a ceiling below the model's window. The gap is a reserve: <code>max(15% of the window, 16k)</code>. The comment explains why: the 99th percentile of growth in a single step is about 22k tokens, so a reserve smaller than that risks one step pushing the context over the limit before compaction can run<span class="cite" data-r="1"></span>. Models with an unknown window are treated as 200k<span class="cite" data-r="1"></span>.</p>
+
+<h2>Background precompute</h2>
+<p>A summary takes 30 to 60 seconds to generate. If OpenCode waited until the ceiling to start it, the user would wait too. So it starts a <b>background</b> summary 60k tokens before the ceiling, a lead chosen because growth of 25k or more in one step happens about once in twenty steps, and a summary must finish within a few steps<span class="cite" data-r="1"></span>. When the ceiling arrives, the held summary is swapped in instantly, provided the conversation since the summary started (the tail) is no more than 40% of the reserve-adjusted window; otherwise the precomputed summary is stale and the harness summarizes on the critical path<span class="cite" data-r="1"></span>. Background summaries that fail twice stop being attempted<span class="cite" data-r="1"></span>.</p>
+
+<figure class="ix"><svg viewBox="0 0 680 150" role="img" aria-label="Compaction timeline">
+<g data-t="Fits" data-d="Below the precompute line the full history is sent unchanged, so the prompt cache keeps working."><rect class="b" x="10" y="40" width="250" height="50" rx="6"/><text x="135" y="70" text-anchor="middle">fits: send unchanged</text></g>
+<g data-t="Precompute window" data-d="From 60k below the ceiling, a background summary is started if the cache is still warm. The full history keeps being sent meanwhile."><rect class="a" x="265" y="40" width="240" height="50" rx="6"/><text x="385" y="70" text-anchor="middle">background summary</text></g>
+<g data-t="Ceiling" data-d="max(15% of window, 16k) below the window. At the ceiling the held summary is swapped in, or a summary is made on the critical path."><rect class="r" x="510" y="40" width="160" height="50" rx="6"/><text x="590" y="70" text-anchor="middle">compact now</text></g>
+<text x="10" y="120" class="s">0</text><text x="262" y="120" class="s">ceiling - 60k</text><text x="505" y="120" class="s">ceiling</text><text x="640" y="120" class="s">window</text>
+</svg><figcaption>Three zones of the context. Select a zone.</figcaption></figure>
+
+<h2>The cache rule</h2>
+<p>Here is the subtle part. Generating a summary means sending the whole conversation to the model. If the prompt cache is warm, that request is cheap; if it has expired, it costs a full uncached read of perhaps 150k tokens. The provider cache lasts about five minutes, so OpenCode does not start a background summary if more than five minutes minus a 30-second margin has passed since the last reply<span class="cite" data-r="1"></span>. Better to wait: the next step will rewarm the cache, and the summary can start then. This is the only place in these harnesses where cache lifetime directly drives a compaction decision, and it follows from the caching economics on <a href="#caching">Prompt caching</a>.</p>
+
+<h2>The summary transcript</h2>
+<p>The summary request must itself fit. OpenCode renders the history to summarize at the richest level that fits the budget, trying shrink factors 0.85, 0.7, 0.5 and 0.35, and degrading older exchanges first through levels<span class="cite" data-r="1"></span>:</p>
+<ol class="walk">
+<li>The whole exchange.</li>
+<li>Tool outputs clipped (to 2,000 characters).</li>
+<li>Tool outputs removed and inputs clipped.</li>
+<li>User messages only.</li>
+<li>Omitted.</li>
+</ol>
+<p>Recent work is kept rich; old work is reduced to what the user asked. The summary's own output budget has a floor of 32k tokens<span class="cite" data-r="1"></span>, so a long session is not summarized into a paragraph. The default settings keep 15k tokens of recent conversation verbatim after the summary<span class="cite" data-r="1"></span>.</p>
+
+<h2>The summary template</h2>
+<p>The summary is not free-form. The template has fixed sections<span class="cite" data-r="1"></span>: Objective; Requirements; Decisions; Work State (Completed, Active, Blocked); Next Move; Relevant Files (at most 15); Important Context. The rules tell the model to preserve workflow state, such as whether work was committed or pushed, and not to mention compaction itself. An update prompt merges a new summary into the previous one, and its comment records a lesson: before a fix in September 2026, update summaries kept too much and grew with every compaction<span class="cite" data-r="1"></span>. If the model returns something that does not fill the template, OpenCode retries once with a nudge<span class="cite" data-r="1"></span>.</p>
+<p>Compare Pi's summary (Goal, Constraints, Progress, Key decisions, Next steps, Critical context) on <a href="#pi-compaction">Pi: compaction</a>: the two converged on almost the same sections independently, which is decent evidence that these are the sections a continuing agent needs.</p>
+
+<h2>How compaction rewrites history</h2>
+<p>The session spec says compaction does not delete events: the event log keeps everything, and compaction rebuilds the <i>active history</i>, the projection the next step sends to the model<span class="cite" data-r="2"></span>. A completed compaction also starts a new instruction epoch (see <a href="#opencode-prompt">Prompts</a>). If a request fails with a context overflow, one overflow-triggered compaction is allowed before retrying; a second overflow is a real error<span class="cite" data-r="2"></span>, which prevents a compact-overflow-compact loop.</p>
+
+<h2>A runnable model</h2>
+<p><code>oc_compaction.py</code> implements the ceiling, precompute start, the cache rule, the tail check and the shrink levels.</p>
+<pre data-lang="python" data-file="oc_compaction.py"><code>&quot;&quot;&quot;OpenCode v2 compaction timing, from packages/core/src/session/compaction.ts.
+
+Constants (with the reasons the source gives):
+  RESERVE_SHARE 15%, RESERVE_MIN 16k   free room before compacting; single steps grew
+                                       by up to ~22k tokens at p99 in real sessions
+  PRECOMPUTE_LEAD 60k                  start a BACKGROUND summary this far before the
+                                       ceiling: a summary takes 30-60 s, and the context
+                                       can grow 25k+ in that time one time in twenty
+  CACHE_LIFETIME 5 min, MARGIN 30 s    only start it while the last response&#x27;s prompt
+                                       cache still has &gt;= 30 s to live, so it reuses it
+  PRECOMPUTED_TAIL_SHARE 40%           a held summary is swapped in with at most this
+                                       much verbatim tail; a longer tail -&gt; summarize anew
+  transcript levels                    whole -&gt; tool outputs clipped (2,000 chars) -&gt;
+                                       outputs removed -&gt; user text only -&gt; omitted,
+                                       applied to every exchange before any goes further
+Run: python oc_compaction.py
+&quot;&quot;&quot;
+RESERVE_SHARE, RESERVE_MIN, PRECOMPUTE_LEAD = 0.15, 16_000, 60_000
+CACHE_LIFETIME, CACHE_MARGIN, TAIL_SHARE = 300, 30, 0.40
+
+def ceiling(window): return window - max(int(window * RESERVE_SHARE), RESERVE_MIN)
+
+def decide(tokens, window, secs_since_last_response, held_summary_tail=None):
+    c = ceiling(window)
+    if tokens &gt;= c:
+        if held_summary_tail is not None and held_summary_tail &lt;= TAIL_SHARE * c:
+            return f&quot;compact now: swap in the held background summary (tail {held_summary_tail:,} &lt;= {int(TAIL_SHARE * c):,})&quot;
+        return &quot;compact now: summarize from scratch on the critical path&quot;
+    if tokens &gt;= c - PRECOMPUTE_LEAD:
+        if CACHE_LIFETIME - secs_since_last_response &gt;= CACHE_MARGIN:
+            return &quot;start a background summary now (cache still warm), keep sending the full history&quot;
+        return &quot;near the ceiling, but the cache is about to expire: do not start a background summary&quot;
+    return &quot;fits: send the whole conversation unchanged (cache reused)&quot;
+
+LEVELS = [&quot;whole&quot;, &quot;tool outputs clipped&quot;, &quot;tool outputs removed, inputs clipped&quot;, &quot;user text only&quot;, &quot;omitted&quot;]
+def flatten(exchanges, budget):
+    level = [0] * len(exchanges)
+    size = lambda: sum(e[l] if l &lt; 4 else 0 for e, l in zip(exchanges, level))
+    for lv in range(1, 5):                     # every exchange reaches a level before any goes further
+        for i in range(len(exchanges)):        # oldest first
+            if size() &lt;= budget: return level, size()
+            level[i] = lv
+    return level, size()
+
+if __name__ == &quot;__main__&quot;:
+    for w in (128_000, 200_000, 1_000_000):
+        print(f&quot;window {w:&gt;9,}: ceiling {ceiling(w):,}, background summary from {ceiling(w) - PRECOMPUTE_LEAD:,}&quot;)
+    print()
+    for tokens, age, tail in [(90_000, 10, None), (120_000, 40, None), (120_000, 290, None),
+                              (171_000, 20, 25_000), (171_000, 20, 90_000)]:
+        print(f&quot;{tokens:&gt;7,} tokens, {age:&gt;3}s since reply:&quot;, decide(tokens, 200_000, age, tail))
+    # each exchange: tokens at [whole, clipped, outputs removed, user only]
+    ex = [(30_000, 9_000, 2_500, 300)] * 6
+    lv, sz = flatten(ex, 40_000)
+    print(&quot;\nsummary transcript for 6 exchanges of 30k under a 40k budget:&quot;)
+    print(&quot;  levels:&quot;, [LEVELS[l] for l in lv], f&quot;-&gt; {sz:,} tokens&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>window   128,000: ceiling 108,800, background summary from 48,800
+window   200,000: ceiling 170,000, background summary from 110,000
+window 1,000,000: ceiling 850,000, background summary from 790,000
+
+ 90,000 tokens,  10s since reply: fits: send the whole conversation unchanged (cache reused)
+120,000 tokens,  40s since reply: start a background summary now (cache still warm), keep sending the full history
+120,000 tokens, 290s since reply: near the ceiling, but the cache is about to expire: do not start a background summary
+171,000 tokens,  20s since reply: compact now: swap in the held background summary (tail 25,000 &lt;= 68,000)
+171,000 tokens,  20s since reply: compact now: summarize from scratch on the critical path
+
+summary transcript for 6 exchanges of 30k under a 40k budget:
+  levels: [&#x27;tool outputs removed, inputs clipped&#x27;, &#x27;tool outputs removed, inputs clipped&#x27;, &#x27;tool outputs removed, inputs clipped&#x27;, &#x27;tool outputs clipped&#x27;, &#x27;tool outputs clipped&#x27;, &#x27;tool outputs clipped&#x27;] -&gt; 34,500 tokens</code></pre>
+<p>The third decision is the cache rule at work: the context is in the precompute window, but 290 seconds have passed, so starting a summary now would pay for a cold read. The last two lines show the tail check: with a held summary and a short tail, compaction is instant; without one, it is on the critical path.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Size the reserve from measured step growth, not a guess.</li>
+<li>Precompute summaries in the background, with a lead time set by summary latency and growth.</li>
+<li>Do not precompute on a cold cache.</li>
+<li>Degrade old exchanges in levels; keep recent ones rich.</li>
+<li>A fixed summary template, with a retry if it is not filled.</li>
+<li>Allow exactly one overflow-triggered compaction.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/session/compaction.ts">sst/opencode: session/compaction.ts</a>, commit 87b75a22 (8 December 2026).</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/session.md">sst/opencode: specs/v2/session.md</a>, commit 87b75a22.</li>
+</ol>

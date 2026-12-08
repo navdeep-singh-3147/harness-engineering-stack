@@ -1,0 +1,56 @@
+<header class="ph"><div class="eb">Harnesses · OpenCode</div><h1>OpenCode</h1>
+<p class="lead">An open-source coding agent built as a client and a server: a TUI, a desktop app and SDKs talk over an HTTP API to a core that owns sessions, tools, permissions and model calls. Its second-generation core ("V2") is unusually explicit about durability: prompts are admitted to a durable inbox before anything runs, every step reloads history from the database, and a write-ahead claim lets a crashed session resume. This section reads <code>sst/opencode</code> at commit 87b75a22 (8 December 2026), mostly <code>packages/core</code> and the design specs in <code>specs/v2</code>.</p>
+<div class="meta"><span>TypeScript, Effect</span><span>MIT</span><span>7 pages</span></div></header>
+
+<p class="thesis">Keep prompt admission separate from execution, make every fact durable before acting on it, and let each step start again from the stored history.</p>
+<p>OpenCode sits between Pi and Claude Code. Like Claude Code it ships a complete product: subagents, a plan mode, permissions, many tools, MCP, a desktop app. Like Pi it is open source and model-agnostic, with per-model system prompts. What makes it worth a deep dive is the core it has grown into: an Effect-based runtime whose specification documents read like a distributed-systems design, applied to a single agent session<span class="cite" data-r="1"></span>.</p>
+
+<h2>The sub-pages</h2>
+<table class="stack"><thead><tr><th>Page</th><th>What it covers</th><th>Runnable</th></tr></thead><tbody>
+<tr><td><a href="#opencode-loop">Admission and the step loop</a></td><td>The durable inbox, steer versus queue delivery, steps that reload history, step allowances, write-ahead claims and crash recovery, retry schedules</td><td><code>oc_inbox.py</code></td></tr>
+<tr><td><a href="#opencode-prompt">Prompts, instructions, agents</a></td><td>The baseline system prompt and per-model overrides, tool guidance, instruction discovery, instructions as hashed deltas, the built-in agents</td><td>none</td></tr>
+<tr><td><a href="#opencode-tools">Tools</a></td><td>The three-value tool contract, what the registry does per call, output bounding, the shell tool's background mode, input repair and name aliases</td><td><code>oc_tools.py</code></td></tr>
+<tr><td><a href="#opencode-compaction">Compaction</a></td><td>Reserve sizing from measured step growth, background summaries timed to the prompt cache, transcript shrink levels, the checkpoint template</td><td><code>oc_compaction.py</code></td></tr>
+<tr><td><a href="#opencode-permissions">Permissions</a></td><td>Rules, last-match-wins layers, saved approvals as a fallback, the deny-ask-allow lattice, per-agent rulesets</td><td><code>oc_permission.py</code></td></tr>
+<tr><td><a href="#opencode-sessions">Sessions, events, snapshots</a></td><td>Minimal durable events and projections, the session log, orphan reconciliation, snapshots in a separate git directory, revert and fork</td><td>none</td></tr>
+</tbody></table>
+
+<h2>Architecture</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 330" role="img" aria-label="OpenCode architecture">
+<defs><marker id="oca" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Clients" data-d="The terminal UI, the desktop app, a CLI and generated SDK clients. They are clients of the server's HTTP API; none of them runs the agent loop itself."><rect class="bx" x="20" y="20" width="170" height="120" rx="12"/><text class="h" x="36" y="44">Clients</text><text class="sm" x="36" y="68">TUI · desktop · CLI</text><text class="sm" x="36" y="86">SDKs (generated)</text></g>
+<g data-t="Server and protocol" data-d="The protocol package defines HTTP operations and transport errors; the server assembles them. Generated clients follow the assembled API. Durable session events can be replayed and followed live."><rect class="b" x="230" y="20" width="190" height="120" rx="12"/><text class="h" x="246" y="44">Server (HTTP API)</text><text class="sm" x="246" y="68">protocol endpoints</text><text class="sm" x="246" y="86">event log + live feed</text></g>
+<g data-t="Session core" data-d="Admission (inbox), execution (a process-global coordinator keyed by session ID), the Location-scoped runner, instructions, compaction, recovery. Runtime behaviour and persistence are owned by packages/core."><rect class="t" x="460" y="20" width="280" height="120" rx="12"/><text class="h" x="476" y="44">Core: sessions</text><text class="sm" x="476" y="68">inbox → execution → runner</text><text class="sm" x="476" y="86">instructions · compaction · recovery</text></g>
+<g data-t="Location-scoped services" data-d="Tools, permissions, model resolution, plugins and the filesystem are scoped to a Location (project directory, later possibly a remote workspace). A session's location decides which services it gets."><rect class="a" x="460" y="170" width="280" height="130" rx="12"/><text class="h" x="476" y="194">Location services</text><text class="sm" x="476" y="218">tool registry · permissions</text><text class="sm" x="476" y="236">model resolution · plugins</text><text class="sm" x="476" y="254">filesystem · snapshots</text></g>
+<g data-t="Storage" data-d="SQLite through Drizzle: durable session events, projections (messages, inbox, instruction state), execution claims, and a machine-local instruction blob store."><rect class="r" x="230" y="170" width="190" height="130" rx="12"/><text class="h" x="246" y="194">SQLite</text><text class="sm" x="246" y="218">events + projections</text><text class="sm" x="246" y="236">inbox, claims, blobs</text></g>
+<g data-t="AI package" data-d="@opencode/ai: providers and protocols, model catalog (models.dev), cache policy, cost, retry classification."><rect class="bx" x="20" y="170" width="170" height="130" rx="12"/><text class="h" x="36" y="194">AI package</text><text class="sm" x="36" y="218">providers, protocols</text><text class="sm" x="36" y="236">models.dev catalog</text></g>
+<path class="ln" d="M190 80H228" marker-end="url(#oca)"/><path class="ln" d="M420 80H458" marker-end="url(#oca)"/><path class="ln" d="M600 140V168" marker-end="url(#oca)"/><path class="ln" d="M460 235H422" marker-end="url(#oca)"/><path class="ln" d="M460 270C300 330 200 300 190 280" marker-end="url(#oca)"/>
+</svg>
+<figcaption>Click each box. Clients never run the loop; the core does, against durable state.</figcaption>
+</figure>
+<p>The specs state who owns what: HTTP operations belong to the protocol package's endpoint definitions, public domain shapes and durable event payloads to the schema package, and runtime behaviour and persistence to core<span class="cite" data-r="1"></span>. A client/server split costs some complexity, but it means a session keeps running when the terminal closes, several clients can watch one session, and a phone can receive a notification and reply to the agent (the specs include a push-notification contract for that)<span class="cite" data-r="1"></span>.</p>
+
+<h2>One prompt, across the sub-pages</h2>
+<ol class="walk">
+<li><b>Admission.</b> The client calls <code>prompt</code>; core records a durable inbox item, then sends an advisory wake. Retrying with the same item ID is harmless (<a href="#opencode-loop">loop</a>).</li>
+<li><b>Execution starts.</b> A write-ahead claim is recorded; the runner enters the session's Location and gets its tools, permissions and model.</li>
+<li><b>Each step</b> reloads history from the database, syncs instruction sources as hashed deltas, estimates the request against the window and compacts if needed, then makes one model call (<a href="#opencode-prompt">prompts</a>, <a href="#opencode-compaction">compaction</a>).</li>
+<li><b>Tool calls</b> are durable before they run; the registry repairs and validates input, the tool asks permission for its action and resources, output is bounded with the full text kept (<a href="#opencode-tools">tools</a>, <a href="#opencode-permissions">permissions</a>).</li>
+<li><b>Messages typed meanwhile</b> steer at the next safe step boundary; queued ones wait for idle.</li>
+<li><b>Going idle</b> releases the claim. If the process died instead, startup recovery resumes the session from the stored history (<a href="#opencode-sessions">sessions</a>).</li>
+</ol>
+
+<h2>Where it sits among the others</h2>
+<table class="stack"><thead><tr><th>Question</th><th>OpenCode's answer</th><th>Compare</th></tr></thead><tbody>
+<tr><td>Where does the loop live?</td><td>In a server; each step is a fresh model call on reloaded history</td><td>Pi: in-process loop over an in-memory context</td></tr>
+<tr><td>How are mid-run messages handled?</td><td>Durable inbox; steer (default) or queue</td><td>Pi's steering and follow-up queues; OpenClaw's queue modes</td></tr>
+<tr><td>How do permissions combine?</td><td>Last match wins across layers; saved approvals only settle asks</td><td>Claude Code: deny, then ask, then allow</td></tr>
+<tr><td>When does compaction run?</td><td>Background summary started 60k tokens early while the cache is warm</td><td>Pi, Hermes: on the critical path at a threshold</td></tr>
+</tbody></table>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/README.md">sst/opencode: specs/v2</a> (README, session.md, tools.md), commit 87b75a22 (8 December 2026).</li>
+<li><a href="https://github.com/sst/opencode">sst/opencode source code</a>, commit 87b75a22.</li>
+</ol>

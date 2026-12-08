@@ -1,0 +1,112 @@
+<header class="ph"><div class="eb">Primitives · 9 of 11</div><h1>Orchestration</h1>
+<p class="lead">Orchestration splits work across contexts, processes and time: subagents, scheduling lanes, heartbeats, cron and work that outlives a window. This page explains why the first reason to split is context isolation, how Claude Code, OpenClaw and Hermes delegate, how to schedule many conversations safely, and how to write a subagent with a structured hand-back.</p>
+<div class="meta"><span>Runnable: subagent.py</span><span>3 interactive diagrams</span></div></header>
+
+<h2>The problem</h2>
+<p>"Find every call to the payments API, check which ones lack retries, and fix them." A single agent greps, opens thirty files, and by the time it starts fixing, its window is full of code it no longer needs. Meanwhile, if the same agent also serves a chat app, two messages from the same user can arrive while it works, and a nightly job wants to run at 02:00. Orchestration is how you split all of this safely.</p>
+
+<h2>What a subagent really is</h2>
+<p>A subagent is the same loop, started by a tool call, with a fresh context and usually a restricted tool set. It runs to completion and returns one result. The parent's window receives a summary, not thirty files.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 300" role="img" aria-label="Parent spawns subagents with isolated contexts; only summaries return">
+<defs><marker id="or1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Parent agent" data-d="Holds the task, the plan and three short structured results. Its window stays small, so its later decisions are made with high-signal context."><rect class="b" x="20" y="100" width="210" height="110" rx="12"/><text class="h" x="36" y="126">Parent agent</text><text class="sm" x="36" y="148">task, plan, 3 short results</text><text class="sm" x="36" y="172">window stays small</text></g>
+<g data-t="Subagent A" data-d="Searches one area with read-only tools on a cheaper model. It may spend tens of thousands of tokens exploring; none of that enters the parent."><rect class="t" x="320" y="20" width="200" height="74" rx="10"/><text class="h" x="336" y="44">Subagent A</text><text class="sm" x="336" y="64">search services/</text><text class="sm" x="336" y="80">read-only, cheaper model</text></g>
+<g data-t="Subagent B" data-d="Same pattern, different area, running in parallel."><rect class="t" x="320" y="118" width="200" height="74" rx="10"/><text class="h" x="336" y="142">Subagent B</text><text class="sm" x="336" y="162">search workers/</text></g>
+<g data-t="Subagent C" data-d="Same pattern, different area."><rect class="t" x="320" y="216" width="200" height="74" rx="10"/><text class="h" x="336" y="240">Subagent C</text><text class="sm" x="336" y="260">search api/</text></g>
+<g data-t="Sidechain transcripts" data-d="Each child's full transcript is saved beside the parent's (Claude Code writes a sidechain .jsonl plus a .meta.json per subagent). The parent never reads them; humans and evals can."><rect class="g" x="570" y="40" width="170" height="230" rx="12"/><text class="h" x="586" y="64">Sidechain logs</text><text class="sm" x="586" y="88">every child transcript</text><text class="sm" x="586" y="104">saved for inspection</text></g>
+<path class="ln" d="M230 130L318 60" marker-end="url(#or1)"/><path class="ln" d="M230 155H318" marker-end="url(#or1)"/><path class="ln" d="M230 180L318 250" marker-end="url(#or1)"/><path class="lnB dash" d="M320 80L232 140" marker-end="url(#or1)"/><text class="sm" x="236" y="96">spawn(task)</text><text class="sm" x="236" y="232">result back</text>
+<path class="ln dash" d="M520 57H568"/><path class="ln dash" d="M520 155H568"/><path class="ln dash" d="M520 253H568"/>
+</svg>
+<figcaption>Isolation, not parallelism, is the main benefit. Parallelism is a bonus when the subtasks are independent.</figcaption>
+</figure>
+
+<h2>How the harnesses delegate</h2>
+<h3>Claude Code</h3>
+<p>The source analysis describes the Agent tool (with Task as a legacy alias) in detail<span class="cite" data-r="1"></span>. It takes a delegation prompt, an optional subagent type, an isolation mode, permission overrides and a working directory. Built-in types depend on configuration and include <b>Explore</b> (reading and searching; write and edit are on its deny list), <b>Plan</b>, a general-purpose agent and a verification agent. Custom agents are markdown files in <code>.claude/agents/</code> whose body is the system prompt and whose frontmatter sets tools, disallowed tools, model, effort, permission mode, MCP servers, hooks, maximum turns, skills, memory scope, background execution and isolation.</p>
+<p>Isolation modes: <b>in-process</b> (the default: shares the filesystem, isolates the conversation), <b>worktree</b> (a temporary git worktree, so parallel agents cannot trample each other's files) and an internal remote mode. By default a subagent does not inherit the parent's history; only its final text and metadata return. Agent teams coordinate through lock-file mutual exclusion on a shared task list rather than a message broker, and the analysis cites roughly seven times the tokens of a standard plan-mode session<span class="cite" data-r="1"></span>.</p>
+<h3>OpenClaw</h3>
+<p>OpenClaw separates two ideas. <b>Routing</b> sends conversations to different isolated agents, each with its own workspace, credentials, sessions and policies. <b>Delegation</b> spawns sub-agents from a running agent, with a bounded spawn depth (the current source defaults to a maximum depth of 5 and at most 5 children per agent; earlier documentation described a default of 1)<span class="cite" data-r="1"></span>. Sub-agents run in their own sessions with restricted session tools, announce results back to the requesting chat, can use a cheaper model, and are archived after an hour by default<span class="cite" data-r="2"></span>.</p>
+<h3>Hermes, DeepSeek Harness, Pi</h3>
+<p>Hermes offers a <code>delegate_task</code> tool for isolated parallel subagents<span class="cite" data-r="3"></span>. DeepSeek Harness ships subagent and Agent Teams plugins and can delegate to Claude Code or Codex<span class="cite" data-r="4"></span>. Pi has no subagents by design: its author objects that they hide work from the user, and instead has Pi invoke itself with <code>pi --print</code> so the output is visible<span class="cite" data-r="5"></span>. Take the objection seriously; the answer is to persist every child transcript, as Claude Code does.</p>
+
+<h2>Four orchestration patterns</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 300" role="img" aria-label="Four patterns: orchestrator-workers, generator-evaluator, pipeline, fan-out and pick">
+<defs><marker id="or2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Orchestrator–workers" data-d="A lead decomposes and delegates; workers explore in isolation and return structured results. Best for search-heavy and research tasks."><rect class="g" x="10" y="10" width="365" height="135" rx="10"/><text class="h" x="24" y="32">Orchestrator–workers</text><rect class="b" x="30" y="60" width="80" height="34" rx="6"/><text class="sm" x="70" y="81" text-anchor="middle">lead</text><rect class="t" x="180" y="44" width="70" height="26" rx="6"/><rect class="t" x="180" y="78" width="70" height="26" rx="6"/><rect class="t" x="180" y="112" width="70" height="26" rx="6"/><path class="ln" d="M110 72L178 57" marker-end="url(#or2)"/><path class="ln" d="M110 77H178" marker-end="url(#or2)"/><path class="ln" d="M110 82L178 125" marker-end="url(#or2)"/><text class="sm" x="262" y="82">research, search</text></g>
+<g data-t="Generator–evaluator" data-d="A separate agent grades the work and its feedback drives the next attempt. Anthropic's long-running app work separates generator and evaluator; Codex can route approvals to an automated reviewer."><rect class="g" x="385" y="10" width="365" height="135" rx="10"/><text class="h" x="399" y="32">Generator–evaluator</text><rect class="b" x="405" y="62" width="110" height="34" rx="6"/><text class="sm" x="460" y="83" text-anchor="middle">builder</text><rect class="a" x="575" y="62" width="110" height="34" rx="6"/><text class="sm" x="630" y="83" text-anchor="middle">critic / QA</text><path class="ln" d="M515 72H573" marker-end="url(#or2)"/><path class="ln" d="M573 88H517" marker-end="url(#or2)"/></g>
+<g data-t="Pipeline" data-d="Each stage is a fresh context with a structured handoff: plan, build, verify. Cheap stages can use cheaper models."><rect class="g" x="10" y="155" width="365" height="135" rx="10"/><text class="h" x="24" y="177">Pipeline</text><rect class="t" x="30" y="205" width="80" height="34" rx="6"/><text class="sm" x="70" y="226" text-anchor="middle">plan</text><rect class="t" x="140" y="205" width="80" height="34" rx="6"/><text class="sm" x="180" y="226" text-anchor="middle">build</text><rect class="t" x="250" y="205" width="80" height="34" rx="6"/><text class="sm" x="290" y="226" text-anchor="middle">verify</text><path class="ln" d="M110 222H138" marker-end="url(#or2)"/><path class="ln" d="M220 222H248" marker-end="url(#or2)"/></g>
+<g data-t="Fan-out and pick" data-d="N independent attempts in parallel; tests or a judge choose the best. Costs N times as much; buys reliability on hard tasks."><rect class="g" x="385" y="155" width="365" height="135" rx="10"/><text class="h" x="399" y="177">Fan-out and pick</text><rect class="b" x="405" y="205" width="70" height="34" rx="6"/><text class="sm" x="440" y="226" text-anchor="middle">task</text><rect class="t" x="525" y="190" width="60" height="22" rx="5"/><rect class="t" x="525" y="216" width="60" height="22" rx="5"/><rect class="t" x="525" y="242" width="60" height="22" rx="5"/><rect class="a" x="640" y="205" width="90" height="34" rx="6"/><text class="sm" x="685" y="226" text-anchor="middle">pick best</text><path class="ln" d="M475 222L523 201" marker-end="url(#or2)"/><path class="ln" d="M475 222H523" marker-end="url(#or2)"/><path class="ln" d="M475 222L523 253" marker-end="url(#or2)"/><path class="ln" d="M585 227H638" marker-end="url(#or2)"/></g>
+</svg>
+<figcaption>Click a pattern for when it fits.</figcaption>
+</figure>
+
+<h2>A subagent with a structured hand-back</h2>
+<p>A child that returns free prose forces the parent to parse prose. Define a contract and validate it. This builds on <code>mini_agent.py</code>:</p>
+{{code:subagent.py}}
+<pre data-lang="text" data-file="output"><code>{
+ "status": "done",
+ "summary": "1 of 2 payment calls lacks a retry.",
+ "evidence": [
+  {
+   "path": "pay.py",
+   "note": "charge() posts without retry"
+  }
+ ],
+ "open_questions": [
+  "Is /charge idempotent?"
+ ]
+}
+child log lines: 7 | parent receives 243 chars</code></pre>
+<p>The child ran real <code>grep</code> and <code>read</code> calls in its own log; the parent received 243 characters with evidence paths it can verify. The depth check, the restricted tools and the sidechain path are the three properties every subagent needs.</p>
+
+<h2>Scheduling many conversations</h2>
+<p>The moment an agent serves more than one conversation, you need a scheduler. OpenClaw's is the most complete published design. Each inbound message gets a <b>session key</b> encoding its scope, and runs are placed on <b>lanes</b> with concurrency limits.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 270" role="img" aria-label="Inbound messages are keyed to sessions and scheduled on lanes">
+<defs><marker id="or3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Inbound" data-d="Messages from chat channels, cron jobs, webhooks and clients, all normalized by the gateway."><rect class="b" x="20" y="30" width="150" height="210" rx="12"/><text class="h" x="36" y="54">Inbound</text><text class="sm" x="36" y="80">Telegram DM</text><text class="sm" x="36" y="100">Slack thread</text><text class="sm" x="36" y="120">WhatsApp group</text><text class="sm" x="36" y="140">cron job</text><text class="sm" x="36" y="160">webhook</text></g>
+<g data-t="Session key" data-d="Encodes scope: agent, channel, DM or group, peer, thread. Scope decides which history and memory load. Choosing per-peer versus shared scope is a privacy decision."><rect class="bx" x="210" y="30" width="230" height="210" rx="12"/><text class="h" x="226" y="54">Session key</text><text class="sm" x="226" y="80">agent:main:telegram:dm:123</text><text class="sm" x="226" y="100">agent:main:slack:group:C9</text><text class="sm" x="226" y="120">agent:main:whatsapp:group:G4</text><text class="sm" x="226" y="140">cron:nightly-report</text><text class="sm" x="226" y="160">hook:5f2e…</text></g>
+<g data-t="Per-session lane" data-d="Concurrency 1. Turns of the same conversation never overlap; the session controller serializes them before global admission."><rect class="t" x="480" y="30" width="260" height="44" rx="8"/><text class="h" x="496" y="57">Per-session lane · 1 at a time</text></g>
+<g data-t="Main lane" data-d="Global cap on concurrent runs (an early analysis gives 4 as the default) to protect the host and provider quotas."><rect class="t" x="480" y="84" width="260" height="44" rx="8"/><text class="h" x="496" y="111">Main lane · global cap</text></g>
+<g data-t="Sub-agent lane" data-d="Separate capacity for delegated work, so sub-agents cannot starve user conversations."><rect class="t" x="480" y="138" width="260" height="44" rx="8"/><text class="h" x="496" y="165">Sub-agent lane</text></g>
+<g data-t="Cron lane" data-d="Scheduled jobs run beside the main lane, in isolated sessions."><rect class="t" x="480" y="192" width="260" height="44" rx="8"/><text class="h" x="496" y="219">Cron lane</text></g>
+<path class="ln" d="M170 135H208" marker-end="url(#or3)"/><path class="ln" d="M440 135H478" marker-end="url(#or3)"/>
+</svg>
+<figcaption>One writer per conversation; parallelism across conversations.</figcaption>
+</figure>
+<p>The current documentation states the ordering precisely: the session controller serializes turns per session before global capacity admission, and each admitted run holds a writer claim so a superseded run cannot commit stale transcript data<span class="cite" data-r="6"></span>. An early analysis gives default lane limits of four concurrent main-lane runs and eight sub-agent runs<span class="cite" data-r="2"></span>. Session keys are a design tool: OpenClaw's DM scopes range from one shared session for all DMs to one per channel and peer, the latter recommended when several people use the agent<span class="cite" data-r="2"></span>. The wrong scope either leaks context between users or fragments one user's history.</p>
+
+<h2>Time: heartbeats, cron and long work</h2>
+<ul>
+<li><b>Heartbeat.</b> OpenClaw's gateway runs a turn in the main session every 30 minutes by default, with an optional <code>HEARTBEAT.md</code> checklist; a reply of exactly <code>HEARTBEAT_OK</code> is suppressed, anything else is delivered<span class="cite" data-r="2"></span>. This is how an always-on assistant notices things unprompted and stays quiet otherwise.</li>
+<li><b>One scheduler.</b> OpenClaw drives all maintenance and cron wakes from a single host timer per gateway; after the machine sleeps, due jobs run once per wake, periodic jobs wait for their previous run, and missed ticks coalesce<span class="cite" data-r="7"></span>. Those three rules prevent the classic cron stampede after a laptop wakes up.</li>
+<li><b>Cron as fresh agents.</b> Hermes stores jobs as JSON; each run creates a fresh agent with no history, injects the attached skills, runs the prompt and delivers the result<span class="cite" data-r="3"></span>.</li>
+<li><b>Work across many windows.</b> Anthropic's initializer and coder pattern keeps continuity in files and git, one feature per session<span class="cite" data-r="8"></span>; see <a href="#memory">Memory</a>.</li>
+</ul>
+
+<h2>Design decisions</h2>
+<ol>
+<li>Split for context first; parallelize only independent subtasks.</li>
+<li>Fix the nesting depth and give children the smallest tool set that works.</li>
+<li>Use cheaper models for search and summarization children; evaluate that it holds up.</li>
+<li>Define and validate the hand-back; reject children that return none.</li>
+<li>Persist child transcripts; sample them in evals.</li>
+<li>Serialize per session, parallelize across sessions, cap every lane.</li>
+</ol>
+<h2>Test it</h2>
+<p>Compare a single agent against orchestrator–workers on a search-heavy task at an equal token budget. Measure success, total tokens, the parent's final context size, and how often a child's summary was wrong (check its evidence paths). The last number is the hidden cost of delegation.</p>
+<div class="keys"><h4>Key takeaways</h4><ul><li>A subagent is the same loop with a fresh context and fewer tools.</li><li>Isolation first, parallelism second.</li><li>Structured hand-backs with evidence; transcripts kept.</li><li>Session keys and lanes: one writer per conversation, capped concurrency.</li><li>One scheduler, coalesced ticks, fresh context per scheduled run.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026. Sections 8 and 10.</li>
+<li>Roy Osherove. <a href="https://gist.github.com/royosherove/971c7b4a350a30ac8a8dad41604a95a0">OpenClaw: architecture deep dive</a>. February 2026.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture</a>.</li>
+<li>MindStudio. <a href="https://www.mindstudio.ai/blog/deepseek-harness-coding-agent/">What is DeepSeek Harness? The open-source coding agent explained</a>. 2026.</li>
+<li>Mario Zechner. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/agent-loop.md">Agent loop</a> (documentation).</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/architecture.md">Gateway architecture</a> (documentation).</li>
+<li>Anthropic. <a href="https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents">Effective harnesses for long-running agents</a>. November 2025.</li>
+</ol>

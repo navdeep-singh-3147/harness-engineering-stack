@@ -1,0 +1,238 @@
+<header class="ph"><div class="eb">Pi · Agent loop</div><h1>Pi: the agent loop</h1>
+<p class="lead">The loop that OpenClaw embeds, read from <code>packages/agent</code> at commit 64dec65: the stateful <code>Agent</code> class and its two message queues, <code>runLoop</code> line by line, how tool batches execute, what happens when a run fails, and how retries are classified and scheduled. Includes a runnable Python port.</p>
+<div class="meta"><span>Runnable: pi_loop.py</span></div></header>
+
+<p>Pi splits the loop into two layers. <code>agent-loop.ts</code> is a set of plain async functions that take a context, a config of hooks and a stream function, and emit events. <code>agent.ts</code> wraps them in a stateful <code>Agent</code> class that owns the transcript, the queues and the abort controller<span class="cite" data-r="1"></span>. Everything specific to coding (tools, sessions, compaction, retries) lives one layer further out, in the coding agent's <code>AgentSession</code>. This page goes from the inside out.</p>
+<blockquote><ol>
+<li><b>The Agent class</b>: one run at a time, two queues, two queue modes</li>
+<li><b>runLoop, line by line</b>: when it stops, steering, hooks, truncated replies</li>
+<li><b>Tool execution</b>: parallel by default, ordered results, per-file queues</li>
+<li><b>Events</b>: what the loop tells the outside world</li>
+<li><b>Failure and retry</b>: synthetic error messages, error classification, backoff</li>
+<li><b>A Python port</b> you can run</li>
+</ol></blockquote>
+
+<h2>The Agent class</h2>
+<p>The <code>Agent</code> class enforces one rule above all: <b>one run at a time</b>. Calling <code>prompt()</code> while a run is active throws "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion."<span class="cite" data-r="1"></span> Everything else about concurrency follows from that rule: new input does not start a second run; it goes into a queue.</p>
+<p>There are two queues, and they are the origin of the queue modes OpenClaw exposes to chat users:</p>
+<table class="stack"><thead><tr><th>Queue</th><th>Filled by</th><th>Read by the loop</th><th>Effect</th></tr></thead><tbody>
+<tr><td>Steering</td><td><code>agent.steer(message)</code></td><td>Before the first call and after every turn</td><td>Injected before the next model call: the run changes course</td></tr>
+<tr><td>Follow-up</td><td><code>agent.followUp(message)</code></td><td>Only when the run would otherwise stop</td><td>Starts another pass of the outer loop: queued work</td></tr>
+</tbody></table>
+<p>Each queue has a <b>mode</b>, <code>one-at-a-time</code> (the default) or <code>all</code>. In one-at-a-time mode, a drain returns only the first queued message; in <code>all</code> mode it returns everything queued<span class="cite" data-r="1"></span>. The difference matters when a user types three corrections while the agent is busy: one-at-a-time gives the model one correction per step, <code>all</code> gives it all three at once.</p>
+<p><code>continue()</code> resumes from the current transcript and has two rules worth noting: the last message must be a user message or a tool result (a provider cannot continue from its own completed reply), and if the last message <i>is</i> an assistant reply, queued steering or follow-up messages are used to start the next run instead of failing<span class="cite" data-r="1"></span>.</p>
+
+<h2>The agent loop, line by line</h2>
+<p><code>packages/agent/src/agent-loop.ts</code> opens with a comment that states its one design decision: the loop works with Pi's own <code>AgentMessage</code> type throughout and converts to the provider's message format only at the call boundary<span class="cite" data-r="1"></span>. That is what lets extensions keep custom message types in the session that the model never sees directly.</p>
+<p>The core is <code>runLoop()</code>, and its shape is two nested <code>while</code> loops. Abridged from the source:</p>
+<pre data-lang="typescript" data-file="packages/agent/src/agent-loop.ts (abridged)"><code>// Check for steering messages at start (user may have typed while waiting)
+let pendingMessages = (await config.getSteeringMessages?.()) || [];
+
+// Outer loop: continues when queued follow-up messages arrive after agent would stop
+while (true) {
+  let hasMoreToolCalls = true;
+  // Inner loop: process tool calls and steering messages
+  while (hasMoreToolCalls || pendingMessages.length > 0) {
+    if (lastCompletedTurn) {
+      const next = await config.prepareNextTurn?.(lastCompletedTurn);   // may compact, switch model
+      ...
+    }
+    for (const message of [...preparedMessages, ...pendingMessages]) {
+      currentContext.messages.push(message);                            // inject steering
+    }
+    const requestUpdate = await config.prepareRequest?.(...);           // last chance to change context
+    const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+    if (message.stopReason === "error" || message.stopReason === "aborted") { ...; return; }
+
+    const toolCalls = message.content.filter((c) => c.type === "toolCall");
+    hasMoreToolCalls = false;
+    if (toolCalls.length > 0) {
+      const batch = message.stopReason === "length"
+        ? await failToolCallsFromTruncatedMessage(toolCalls, emit)
+        : await executeToolCalls(currentContext, message, config, signal, emit);
+      hasMoreToolCalls = !batch.terminate;
+      ...push results...
+    }
+    const decision = await config.finishTurn?.(lastCompletedTurn, signal);
+    if (decision?.action === "end") { ...; return; }
+    pendingMessages = (await config.getSteeringMessages?.()) || [];
+  }
+  // Agent would stop here. Check for follow-up messages.
+  const followUpMessages = (await config.getFollowUpMessages?.()) || [];
+  if (followUpMessages.length > 0) { pendingMessages = followUpMessages; continue; }
+  break;
+}</code></pre>
+<p>Read it as answers to four questions every loop must answer.</p>
+<h3>1. When does it stop?</h3>
+<p>The inner loop runs while the last response had tool calls <i>or</i> there are steering messages waiting. It ends early on an error or abort, or when a <code>finishTurn</code> hook returns <code>end</code>. There is <b>no step limit</b> in the loop itself; a cap, if you want one, belongs in a hook. That matches the launch post's position that the core should not make policy decisions<span class="cite" data-r="6"></span>.</p>
+<h3>2. What happens to messages typed mid-run?</h3>
+<p>Two queues. <b>Steering</b> messages are polled before the first call and after every turn, and injected before the next model call, so the agent changes course without finishing first. <b>Follow-up</b> messages are only checked when the agent would otherwise stop, and restart the outer loop. These are exactly the "steer" and "follow-up" queue modes that OpenClaw exposes to chat users (see <a href="#openclaw">OpenClaw</a>); this is where they come from. A comment notes a subtle case: preparation between turns (for example compaction) can take long, so steering is polled again after it, but only if the earlier poll was empty, so that one-at-a-time delivery is not broken<span class="cite" data-r="1"></span>.</p>
+<h3>3. What can extend a turn?</h3>
+<p>Three hooks bracket each turn: <code>prepareNextTurn</code> (can replace the context, model or thinking level; this is where compaction runs), <code>prepareRequest</code> (a last edit to the request), and <code>finishTurn</code> (can end the run or ask for one more context-only turn). The loop does not know what compaction is; it only knows that something may rewrite the context between turns.</p>
+<h3>4. What if the reply was cut off?</h3>
+<p>This is the detail most loops get wrong. If the model's response stopped because it hit the output-token limit (<code>stopReason === "length"</code>), Pi does not execute its tool calls. The comment explains why: streamed arguments are finalized with a best-effort JSON salvage parser, so a truncated call can parse and validate while being silently incomplete; none are safe to execute, so each is reported as an error asking the model to re-issue it<span class="cite" data-r="1"></span>. Picture an <code>edit</code> whose replacement text was cut off half-way: it is valid JSON and it would corrupt the file.</p>
+
+<h3>The loop in Python</h3>
+<p><code>pi_loop.py</code> ports the control flow, not the types, so you can run it and watch the two queues, the truncation rule and the tool batching.</p>
+<pre data-lang="python" data-file="pi_loop.py"><code>&quot;&quot;&quot;A Python port of the control flow of Pi&#x27;s runLoop (packages/agent/src/agent-loop.ts).
+
+Same structure as the TypeScript: an OUTER loop that only exists to pick up
+follow-up messages queued while the agent was finishing, and an INNER loop
+that runs while there are tool calls or steering messages. Plus three details
+worth copying:
+  * steering messages are injected BEFORE the next model call
+  * a response cut off by the token limit (&quot;length&quot;) fails all its tool calls
+    instead of executing possibly-truncated arguments
+  * tools run in parallel by default, results are appended IN CALL ORDER,
+    and any tool marked sequential forces the whole batch to run in order
+Run: python pi_loop.py
+&quot;&quot;&quot;
+import asyncio
+
+class Queues:
+    def __init__(self, steering=None, followups=None):
+        self.steering, self.followups = steering or {}, followups or []
+    async def get_steering(self, turn):          # Pi: config.getSteeringMessages()
+        return self.steering.pop(turn, [])
+    async def get_followups(self):               # Pi: config.getFollowUpMessages()
+        out, self.followups = self.followups, []
+        return out
+
+TOOLS = {
+    &quot;read&quot;:  {&quot;mode&quot;: &quot;parallel&quot;,   &quot;delay&quot;: 0.03, &quot;run&quot;: lambda a: f&quot;&lt;contents of {a}&gt;&quot;},
+    &quot;grep&quot;:  {&quot;mode&quot;: &quot;parallel&quot;,   &quot;delay&quot;: 0.01, &quot;run&quot;: lambda a: f&quot;3 matches for {a}&quot;},
+    &quot;edit&quot;:  {&quot;mode&quot;: &quot;sequential&quot;, &quot;delay&quot;: 0.01, &quot;run&quot;: lambda a: f&quot;edited {a}&quot;},
+}
+
+async def run_tool(call, log):
+    t = TOOLS[call[&quot;name&quot;]]
+    log.append(f&quot;    start {call[&#x27;name&#x27;]}({call[&#x27;arg&#x27;]})&quot;)
+    await asyncio.sleep(t[&quot;delay&quot;])
+    log.append(f&quot;    end   {call[&#x27;name&#x27;]}({call[&#x27;arg&#x27;]})&quot;)
+    return {&quot;role&quot;: &quot;toolResult&quot;, &quot;id&quot;: call[&quot;id&quot;], &quot;content&quot;: t[&quot;run&quot;](call[&quot;arg&quot;])}
+
+async def execute(calls, log):
+    if any(TOOLS[c[&quot;name&quot;]][&quot;mode&quot;] == &quot;sequential&quot; for c in calls):
+        return [await run_tool(c, log) for c in calls]           # executeToolCallsSequential
+    return list(await asyncio.gather(*(run_tool(c, log) for c in calls)))  # parallel, ordered
+
+async def run_loop(context, model, q, log):
+    pending = await q.get_steering(0)
+    turn = 0
+    while True:                                   # outer: follow-ups
+        more_tools = True
+        while more_tools or pending:              # inner: tools and steering
+            for m in pending:
+                log.append(f&quot;  inject {m[&#x27;role&#x27;]}: {m[&#x27;content&#x27;]!r}&quot;)
+                context.append(m)
+            pending = []
+            msg = model(context)                  # streamAssistantResponse
+            context.append(msg); turn += 1
+            log.append(f&quot;turn {turn}: model -&gt; stop={msg[&#x27;stop&#x27;]} calls={[c[&#x27;name&#x27;] for c in msg[&#x27;calls&#x27;]]}&quot;)
+            more_tools = False
+            if msg[&quot;calls&quot;]:
+                if msg[&quot;stop&quot;] == &quot;length&quot;:       # failToolCallsFromTruncatedMessage
+                    results = [{&quot;role&quot;: &quot;toolResult&quot;, &quot;id&quot;: c[&quot;id&quot;], &quot;error&quot;: True,
+                                &quot;content&quot;: &quot;not executed: output hit the token limit; re-issue&quot;} for c in msg[&quot;calls&quot;]]
+                    log.append(&quot;    all calls failed (truncated arguments)&quot;)
+                else:
+                    results = await execute(msg[&quot;calls&quot;], log)
+                context.extend(results); more_tools = True
+            pending = await q.get_steering(turn)
+        follow = await q.get_followups()
+        if follow:
+            log.append(&quot;  agent would stop; follow-up queued -&gt; continue&quot;)
+            pending = follow; continue
+        break
+    log.append(&quot;agent_end&quot;)
+
+def scripted_model():
+    script = iter([
+        {&quot;stop&quot;: &quot;toolUse&quot;, &quot;calls&quot;: [{&quot;id&quot;: &quot;1&quot;, &quot;name&quot;: &quot;read&quot;, &quot;arg&quot;: &quot;auth.py&quot;}, {&quot;id&quot;: &quot;2&quot;, &quot;name&quot;: &quot;grep&quot;, &quot;arg&quot;: &quot;ttl&quot;}]},
+        {&quot;stop&quot;: &quot;length&quot;,  &quot;calls&quot;: [{&quot;id&quot;: &quot;3&quot;, &quot;name&quot;: &quot;edit&quot;, &quot;arg&quot;: &quot;auth.py&quot;}]},
+        {&quot;stop&quot;: &quot;toolUse&quot;, &quot;calls&quot;: [{&quot;id&quot;: &quot;4&quot;, &quot;name&quot;: &quot;edit&quot;, &quot;arg&quot;: &quot;auth.py&quot;}, {&quot;id&quot;: &quot;5&quot;, &quot;name&quot;: &quot;read&quot;, &quot;arg&quot;: &quot;test.py&quot;}]},
+        {&quot;stop&quot;: &quot;stop&quot;,    &quot;calls&quot;: []},
+        {&quot;stop&quot;: &quot;stop&quot;,    &quot;calls&quot;: []},
+    ])
+    return lambda ctx: next(script)
+
+if __name__ == &quot;__main__&quot;:
+    log, ctx = [], [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;fix the TTL bug&quot;}]
+    q = Queues(steering={1: [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;use milliseconds&quot;}]},
+               followups=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;now update the README&quot;}])
+    asyncio.run(run_loop(ctx, scripted_model(), q, log))
+    print(&quot;\n&quot;.join(log))
+    order = [m[&quot;id&quot;] for m in ctx if m.get(&quot;role&quot;) == &quot;toolResult&quot;]
+    print(&quot;tool results in context, in order:&quot;, order)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>turn 1: model -&gt; stop=toolUse calls=[&#x27;read&#x27;, &#x27;grep&#x27;]
+    start read(auth.py)
+    start grep(ttl)
+    end   grep(ttl)
+    end   read(auth.py)
+  inject user: &#x27;use milliseconds&#x27;
+turn 2: model -&gt; stop=length calls=[&#x27;edit&#x27;]
+    all calls failed (truncated arguments)
+turn 3: model -&gt; stop=toolUse calls=[&#x27;edit&#x27;, &#x27;read&#x27;]
+    start edit(auth.py)
+    end   edit(auth.py)
+    start read(test.py)
+    end   read(test.py)
+turn 4: model -&gt; stop=stop calls=[]
+  agent would stop; follow-up queued -&gt; continue
+  inject user: &#x27;now update the README&#x27;
+turn 5: model -&gt; stop=stop calls=[]
+agent_end
+tool results in context, in order: [&#x27;1&#x27;, &#x27;2&#x27;, &#x27;3&#x27;, &#x27;4&#x27;, &#x27;5&#x27;]</code></pre>
+<p>Follow the output: the steering message "use milliseconds" arrives after turn 1 and is injected before turn 2. Turn 2 is cut off, so its edit is failed rather than run. In turn 3 the presence of a sequential tool (<code>edit</code>) makes the whole batch run in order. Turn 4 would end the run, but a follow-up is queued, so the outer loop continues. In turn 1, <code>grep</code> finished before <code>read</code>, yet the results are in call order.</p>
+
+<h2>Tool execution</h2>
+<ul>
+<li><b>Parallel by default, ordered results.</b> <code>executeToolCalls</code> runs a batch concurrently with <code>Promise.all</code> and then emits results in the order of the calls, not of completion<span class="cite" data-r="1"></span>. Providers expect each result to follow its call, and ordered results keep the transcript deterministic for caching and replay.</li>
+<li><b>One sequential tool serializes the batch.</b> If any tool in the batch declares <code>executionMode: "sequential"</code>, or the config sets sequential execution, the whole batch runs one at a time<span class="cite" data-r="1"></span>. That is a coarser rule than Claude Code's concurrency classes, and simpler to reason about.</li>
+<li><b>Per-file mutation queues.</b> Separately, <code>file-mutation-queue.ts</code> serializes write operations that target the same file (resolved through <code>realpath</code>), while operations on different files still run in parallel<span class="cite" data-r="1"></span>. Two edits to one file can never interleave, even from different tool calls.</li>
+<li><b>Hooks around every call.</b> Each call goes through argument validation, <code>beforeToolCall</code> (which can block it or mark the batch as terminating), execution, and <code>afterToolCall</code> (which can rewrite the result)<span class="cite" data-r="1"></span>. A batch terminates the run only if <i>every</i> call in it asked to terminate.</li>
+</ul>
+
+
+<h2>Events</h2>
+<p>The loop communicates only through events, which is why the same loop can drive a terminal UI, an RPC server, an SDK and OpenClaw's gateway. The event types are few<span class="cite" data-r="2"></span>:</p>
+<table class="stack"><thead><tr><th>Event</th><th>When</th></tr></thead><tbody>
+<tr><td><code>agent_start</code> / <code>agent_end</code></td><td>Once per run; <code>agent_end</code> carries every new message</td></tr>
+<tr><td><code>turn_start</code> / <code>turn_end</code></td><td>Per model call; <code>turn_end</code> carries the reply and its tool results</td></tr>
+<tr><td><code>message_start</code> / <code>message_update</code> / <code>message_end</code></td><td>Per message; updates carry streaming deltas (text, thinking, tool-call arguments)</td></tr>
+<tr><td><code>tool_execution_start</code> / <code>_update</code> / <code>_end</code></td><td>Per tool call, including partial results while a tool runs</td></tr>
+</tbody></table>
+<p>One detail in <code>streamAssistantResponse</code>: the partial assistant message is pushed into the context as soon as streaming starts and replaced on every delta, so anything inspecting the context mid-stream sees the reply as it is being written<span class="cite" data-r="1"></span>. Before each call, an optional <code>transformContext</code> hook can rewrite Pi's own messages, then <code>convertToLlm</code> turns them into the provider's format; the API key is resolved per call, which matters for short-lived OAuth tokens<span class="cite" data-r="1"></span>.</p>
+
+<h2>Failure and retry</h2>
+<h3>Failures become messages</h3>
+<p>If a run throws, the <code>Agent</code> class does not leave the transcript in an unknown state. It creates an assistant message with empty content, <code>stopReason</code> set to <code>aborted</code> or <code>error</code>, and the error text, and emits the normal end-of-message, end-of-turn and end-of-run events for it<span class="cite" data-r="1"></span>. Every consumer (UI, session file, extensions) sees a failure through the same path as a reply, and the history stays well-formed.</p>
+<h3>Which errors are retried</h3>
+<p>Retries are handled one layer out, by the coding agent's session, using helpers in <code>pi-ai</code>. Whether an error is retryable is decided by matching the error text against two lists<span class="cite" data-r="3"></span>. Retryable patterns include provider overload ("overloaded", "server_busy", "model is at capacity"), queue admission timeouts, rate limits ("rate limit", "too many requests", throttling), HTTP 429 and 5xx codes, "service temporarily unavailable", and generic server or provider errors. A separate non-retryable list catches errors that look like rate limits but are not transient, such as subscription usage limits returned as 429s. The comments are a record of real provider messages: one notes that "temporarily" is required in the provider-unavailable pattern, because a plain "provider unavailable" is often a lasting routing error that retrying will not fix<span class="cite" data-r="3"></span>.</p>
+<h3>How long to wait</h3>
+<p>By default, auto-retry is on with 3 retries, a base delay of 2 seconds doubling each attempt, and a 60-second cap<span class="cite" data-r="4"></span><span class="cite" data-r="3"></span>. The session emits <code>auto_retry_start</code> and <code>auto_retry_end</code> events so the UI can show what is happening, resets the counter on the first successful reply, and remembers the failed response so the retry is routed with it even though it is no longer in the context<span class="cite" data-r="5"></span>.</p>
+<table class="stack"><thead><tr><th>Attempt</th><th>Delay</th></tr></thead><tbody>
+<tr><td>1</td><td>2 s</td></tr><tr><td>2</td><td>4 s</td></tr><tr><td>3</td><td>8 s</td></tr><tr><td>cap</td><td>60 s</td></tr>
+</tbody></table>
+<p>Context overflow is not retried this way; it is recovered by compacting and retrying once (see <a href="#pi-compaction">Compaction</a>).</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>One active run; everything else is queued.</li>
+<li>Two queues with distinct semantics, steering and follow-up, each with a drain mode.</li>
+<li>Fail every tool call from a truncated reply.</li>
+<li>Parallel tools, results in call order; sequential tools serialize the batch; per-file mutation queues.</li>
+<li>Turn failures into ordinary assistant messages with a stop reason.</li>
+<li>Classify retryable errors by pattern, with an explicit not-retryable list, and back off exponentially with a cap.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/badlogic/pi-mono/tree/main/packages/agent/src">pi-mono: packages/agent/src</a> (<code>agent-loop.ts</code>, <code>agent.ts</code>), commit 64dec65 (8 December 2026).</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/agent/src/types.ts">pi-mono: packages/agent/src/types.ts</a> (<code>AgentEvent</code>), commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/ai/src/utils/retry.ts">pi-mono: packages/ai/src/utils/retry.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/settings-defaults.ts">pi-mono: packages/coding-agent/src/core/settings-defaults.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/agent-session.ts">pi-mono: packages/coding-agent/src/core/agent-session.ts</a>, commit 64dec65.</li>
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+</ol>

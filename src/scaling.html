@@ -1,0 +1,58 @@
+<header class="ph"><div class="eb">Build · 3 of 4</div><h1>Scaling and cost</h1>
+<p class="lead">What changes when one harness becomes a service for thousands of sessions: where the money goes, how to keep sandboxes warm, why stateless workers make scaling easy, how to route models by step type, and where back-pressure belongs.</p>
+<div class="meta"><span>Runnable: cache_stats.py</span></div></header>
+
+<p class="thesis">After model choice, the cache hit rate is your largest cost lever, and the sandbox is your largest latency lever.</p>
+
+<h2>Deployment topology</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 360" role="img" aria-label="Scaled deployment: gateway with queues, stateless worker pool, sandbox pool, state stores, model router">
+<defs><marker id="sc1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Gateway and queues" data-d="Per-session serial queues, a global lane cap, per-tenant quotas and per-provider rate limits. When queues grow, reject new work early with a clear message rather than letting everyone's latency degrade."><rect class="bx" x="20" y="130" width="150" height="100" rx="12"/><text class="h" x="36" y="154">Gateway</text><text class="sm" x="36" y="178">queues, lane caps</text><text class="sm" x="36" y="196">quotas, rate limits</text></g>
+<g data-t="Stateless worker pool" data-d="Any worker runs any turn: it reads history from the log and addresses the sandbox by session id. Scale horizontally; if a worker dies mid-turn another picks the session up from the log."><rect class="b" x="220" y="110" width="170" height="140" rx="12"/><text class="h" x="236" y="134">Worker pool</text><text class="sm" x="236" y="158">stateless runtimes</text><text class="sm" x="236" y="176">autoscaled on queue depth</text><text class="sm" x="236" y="194">crash → resume from log</text></g>
+<g data-t="Model router" data-d="Routes by step type: the strongest model for main-loop decisions, fast cheap models for search subagents and compaction summaries, a small fast model for the permission classifier. Tracks usage and cache statistics per call."><rect class="a" x="440" y="20" width="300" height="90" rx="12"/><text class="h" x="456" y="44">Model router</text><text class="sm" x="456" y="68">route by step type; cache stats per call</text><text class="sm" x="456" y="86">fallbacks on overload</text></g>
+<g data-t="Sandbox pool" data-d="Warm pools of containers or microVMs per tenant; session affinity, because shell state, installed packages and build caches live there; snapshots between turns; recycling on a schedule and on any suspicion of compromise."><rect class="r" x="440" y="135" width="300" height="90" rx="12"/><text class="h" x="456" y="159">Sandbox pool</text><text class="sm" x="456" y="183">warm per tenant, session affinity</text><text class="sm" x="456" y="201">snapshots, recycling</text></g>
+<g data-t="State stores" data-d="Postgres (or similar) for the event log and session metadata; object storage for blobs and snapshots; a search index for memory. Encrypt at rest; retention per tenant."><rect class="t" x="440" y="250" width="300" height="90" rx="12"/><text class="h" x="456" y="274">State</text><text class="sm" x="456" y="298">event log DB · blob store · index</text><text class="sm" x="456" y="316">encrypted, retention per tenant</text></g>
+<path class="ln" d="M170 180H218" marker-end="url(#sc1)"/><path class="ln" d="M390 140L438 80" marker-end="url(#sc1)"/><path class="ln" d="M390 180H438" marker-end="url(#sc1)"/><path class="ln" d="M390 220L438 290" marker-end="url(#sc1)"/>
+</svg>
+<figcaption>Click a box. The worker pool in the middle holds no state, which is what lets everything around it scale independently.</figcaption>
+</figure>
+
+<h2>Where the money goes</h2>
+<p>For agent workloads input tokens dominate, because every step re-reads the whole history. With prompt caching, cached reads are billed at a fraction of the normal input price and cache writes at a premium; the exact multipliers depend on the provider and model<span class="cite" data-r="1"></span>. <code>cache_stats.py</code> (on the <a href="#caching">Caching</a> page) simulates one 40-step turn with illustrative ratios of 1.0 for uncached input, 0.1 for a cache read and 1.25 for a cache write:</p>
+<table class="stack"><thead><tr><th>Scenario</th><th>Hit rate</th><th>Input units</th></tr></thead><tbody>
+<tr><td>Append-only history, warm cache</td><td>96%</td><td>359,000</td></tr>
+<tr><td>No caching at all</td><td>–</td><td>2,440,000</td></tr>
+<tr><td>Timestamp in the system prompt (cache broken every step)</td><td>0%</td><td>3,050,000</td></tr>
+</tbody></table>
+<p>Same work, an eightfold difference between the first and last rows, and the broken-cache case is worse than not caching at all because it pays the write premium every step. Track hit rate per session as a first-class metric and alert when a deploy drops it. The harness pages show how each production harness protects it: Codex appends configuration changes<span class="cite" data-r="2"></span>, Hermes forbids mid-conversation prompt changes, OpenClaw puts a time zone but no live clock in the prompt.</p>
+
+<h2>Sandbox pools</h2>
+<p>Starting a container or microVM per turn adds seconds to every turn. Keep warm pools per tenant, give each session affinity to its sandbox (shell state, installed packages and build caches live there), snapshot the workspace between turns so a session can move hosts, and recycle on a schedule and on any suspicion of compromise. Credentials never live in the image: the egress proxy injects short-lived tokens for allowed hosts (see <a href="#sandboxing">Sandboxing</a>).</p>
+
+<h2>Stateless workers, stateful sessions</h2>
+<p>Because the runtime keeps nothing between turns, any worker can run any turn. That is what lets you scale workers horizontally behind the gateway's queues and survive a worker dying mid-turn: another picks up the session from the log, adds synthetic results for dangling tool calls, and continues (see <code>session_demo.py</code> on the <a href="#sessions">Sessions</a> page). Codex stays stateless on the client for a related reason: customers with Zero Data Retention rule out provider-side conversation state<span class="cite" data-r="2"></span>.</p>
+
+<h2>Route models by step type</h2>
+<table class="stack"><thead><tr><th>Step</th><th>Model class</th><th>Why</th></tr></thead><tbody>
+<tr><td>Main loop decisions</td><td>Strongest</td><td>Errors compound across steps</td></tr>
+<tr><td>Search subagents</td><td>Fast and cheap</td><td>Read-heavy, summary output</td></tr>
+<tr><td>Compaction summaries</td><td>Cheap</td><td>Structured template, bounded output</td></tr>
+<tr><td>Permission classifier</td><td>Small, fast</td><td>Latency-sensitive, narrow task</td></tr>
+<tr><td>Trajectory judge in evals</td><td>Strong, calibrated</td><td>Measurement quality</td></tr>
+</tbody></table>
+<p>Multi-agent systems spend far more tokens than single agents; Anthropic reported its research system using about fifteen times the tokens of a chat interaction, which is worth it only for tasks whose value justifies it<span class="cite" data-r="3"></span>. Route subagents to cheaper models and measure cost per successful task, not cost per call.</p>
+
+<h2>Back-pressure and fairness</h2>
+<p>Enforce global lane caps, per-tenant quotas and per-provider rate limits in the gateway, not the runtime, so a single place decides what runs. OpenClaw's main lane cap is the simplest example of this<span class="cite" data-r="4"></span>. When a provider returns overload errors, back off and fall back to another model for non-critical step types first.</p>
+
+<h2>Data governance</h2>
+<p>Transcripts contain whatever the agent read: source code, customer emails, secrets that leaked into output. Encrypt at rest, set retention per tenant, redact before using traces for evals or training, and keep the event log and blob store under the same access controls as the data the agent can reach.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Anthropic. <a href="https://docs.claude.com/en/docs/build-with-claude/prompt-caching">Prompt caching</a>. Claude documentation.</li>
+<li>OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+<li>Anthropic. <a href="https://www.anthropic.com/engineering/multi-agent-research-system">How we built our multi-agent research system</a>. 2025.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/architecture.md">Gateway architecture</a>. Documentation, 2026.</li>
+</ol>

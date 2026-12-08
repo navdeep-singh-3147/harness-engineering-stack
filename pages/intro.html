@@ -1,0 +1,63 @@
+<header class="ph"><div class="eb">Get started</div><h1>Introduction</h1>
+<p class="lead">These docs teach agent harness engineering the way package documentation teaches a library: one concept per page, each page a complete deep dive with diagrams you can click, code you can run, simulators you can drive, and numbered references you can check.</p>
+<div class="meta"><span>Start here</span></div></header>
+
+<h2>What a harness is</h2>
+<p>A language model on its own is a function: tokens in, tokens out, no memory, no hands. An <b>agent</b> is that model placed inside a system that calls it repeatedly, shows it the right information each time, lets it request actions, carries those actions out safely, and remembers what happened. That system is the <b>harness</b>. Everything an agent product does that the raw model cannot do lives there.</p>
+<p>OpenAI's engineering team described the resulting discipline in early 2026 as designing the constraints, feedback loops, documentation structures, linting rules, observability pipelines and lifecycle management that let coding agents operate reliably at scale<span class="cite" data-r="1"></span>. Anthropic frames the core of it as curating the smallest set of high-signal tokens for each model call<span class="cite" data-r="2"></span>. An academic survey from the same year treats the harness as an independent system layer with seven parts: execution, tooling, context, lifecycle, observability, verification and governance<span class="cite" data-r="3"></span>. These docs use a slightly different cut, eight primitives, introduced on the next page.</p>
+
+<h2>Who these docs are for</h2>
+<p>Engineers who have built something with an LLM API, possibly a retrieval pipeline or a simple agent, and now need to design one that survives production: long sessions, real tools, untrusted inputs, many users, cost limits, and evaluations that mean something. You should be comfortable reading Python. No prior knowledge of operating-system sandboxing, caching internals or evaluation statistics is assumed; each is explained from zero on its page.</p>
+
+<h2>How the docs are organized</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 250" role="img" aria-label="Five sections of the docs and how they build on each other">
+<defs><marker id="i1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Get started" data-d="The vocabulary and the mental model every other page assumes: what a harness is, the eight primitives, and three claims to test rather than trust."><rect class="b" x="20" y="90" width="120" height="70" rx="10"/><text class="h" x="80" y="120" text-anchor="middle">Get started</text><text class="sm" x="80" y="140" text-anchor="middle">2 pages</text></g>
+<g data-t="Primitives" data-d="Eleven deep dives, one per building block: the loop, context, caching, compaction, memory, tools, sandboxing, permissions, orchestration, sessions, evals. Each has runnable code and a test."><rect class="t" x="180" y="90" width="140" height="70" rx="10"/><text class="h" x="250" y="120" text-anchor="middle">Primitives</text><text class="sm" x="250" y="140" text-anchor="middle">11 pages</text></g>
+<g data-t="Harnesses" data-d="Six real harnesses traced end to end in the vocabulary of the primitives: Claude Code, Codex CLI, Pi, OpenClaw, Hermes Agent and DeepSeek Harness, then compared."><rect class="a" x="360" y="30" width="140" height="70" rx="10"/><text class="h" x="430" y="60" text-anchor="middle">Harnesses</text><text class="sm" x="430" y="80" text-anchor="middle">7 pages</text></g>
+<g data-t="Build" data-d="A reference architecture, an eight-week build plan using the code from the primitive pages, the economics of scale, and a casebook of production failures."><rect class="r" x="360" y="150" width="140" height="70" rx="10"/><text class="h" x="430" y="180" text-anchor="middle">Build</text><text class="sm" x="430" y="200" text-anchor="middle">4 pages</text></g>
+<g data-t="Practice" data-d="Experiments worth publishing, self-test questions with hidden answers, and a glossary."><rect class="bx" x="560" y="90" width="170" height="70" rx="10"/><text class="h" x="645" y="120" text-anchor="middle">Practice</text><text class="sm" x="645" y="140" text-anchor="middle">3 pages</text></g>
+<path class="ln" d="M140 125H178" marker-end="url(#i1)"/><path class="ln" d="M320 115L358 70" marker-end="url(#i1)"/><path class="ln" d="M320 135L358 180" marker-end="url(#i1)"/><path class="ln" d="M500 70L558 115" marker-end="url(#i1)"/><path class="ln" d="M500 180L558 135" marker-end="url(#i1)"/>
+</svg>
+<figcaption>Read Get started and the Primitives in order; after that, the Harness and Build sections can be read in any order.</figcaption>
+</figure>
+
+<h3>Anatomy of a primitive page</h3>
+<ol class="walk">
+<li><b>The problem</b>, in a situation you will meet in production.</li>
+<li><b>The mechanism</b>, drawn as a clickable diagram: click any box for its explanation.</li>
+<li><b>The design space</b>: the decisions you must make and what each option costs.</li>
+<li><b>How real harnesses decide</b>, with citations to their source code, papers and documentation.</li>
+<li><b>Working code</b>: complete Python you can copy and run. Every file listed by name was executed before publishing; short sketches are labelled as sketches.</li>
+<li><b>A simulator</b> where the behaviour is easier to feel than to read.</li>
+<li><b>Failure modes</b>, a <b>test</b> you can run against any harness, and <b>key takeaways</b>.</li>
+<li><b>References</b>, numbered; the small blue numbers in the text jump to them.</li>
+</ol>
+
+<h2>The reference code</h2>
+<p>The primitive pages build one small harness piece by piece. Each file runs with the Python standard library; only talking to a real model needs the <code>anthropic</code> package and an API key.</p>
+<table class="stack"><thead><tr><th>File</th><th>Page</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>mini_agent.py</code></td><td>The agent loop</td><td>A complete agent: loop with caps and recovery, four tools, policy hook, append-only log, crash repair. <code>--fake</code> runs it offline with a scripted model.</td></tr>
+<tr><td><code>compaction.py</code></td><td>Compaction</td><td>A cheapest-first pipeline: result budgets with references, clearing, structured summarization.</td></tr>
+<tr><td><code>memory_search.py</code></td><td>Memory</td><td>Chunking, BM25, a toy embedding and hybrid ranking.</td></tr>
+<tr><td><code>policy.py</code></td><td>Permissions</td><td>A layered decision engine: hard deny, hooks, allow rules, modes, classifier.</td></tr>
+<tr><td><code>sandbox.py</code></td><td>Sandboxing</td><td>bubblewrap and Seatbelt invocations for a shell tool.</td></tr>
+<tr><td><code>eval_stats.py</code></td><td>Evals</td><td>Confidence intervals and a task-level bootstrap for comparing harnesses.</td></tr>
+</tbody></table>
+
+<h2>Conventions</h2>
+<ul>
+<li><b>Step, turn, session</b> are used precisely: one model call with its tool calls; one user request until control returns; one durable log. The agent loop page defines them.</li>
+<li><b>Facts about specific harnesses</b> are dated: they describe the projects as of early December 2026 and cite where they come from. Several of these projects ship weekly; check the source before you publish a version-specific claim.</li>
+<li><b>Illustrative numbers</b> (prices in simulators, sample scores) are labelled where they appear.</li>
+<li><b>Keyboard:</b> <code>Ctrl</code> or <code>⌘</code> + <code>.</code> toggles the sidebar; every diagram node can be focused with Tab and opened with Enter.</li>
+</ul>
+<div class="tip"><h4>Where to go next</h4><p style="margin:0">Read <a href="#mental-model">The mental model</a>. It takes about fifteen minutes and every other page depends on it.</p></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Ryan Lopopolo, OpenAI. <a href="https://openai.com/index/harness-engineering/">Harness engineering: leveraging Codex in an agent-first world</a>. 11 February 2026.</li>
+<li>Anthropic Applied AI team. <a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">Effective context engineering for AI agents</a>. Anthropic Engineering.</li>
+<li>Li et al. <a href="https://picrew.github.io/LLM-Harness/paper.pdf">Agent Harness Engineering: A Survey</a>. 2026.</li>
+</ol>

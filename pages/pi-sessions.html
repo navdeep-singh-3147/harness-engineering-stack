@@ -1,0 +1,204 @@
+<header class="ph"><div class="eb">Pi · Sessions</div><h1>Pi: sessions</h1>
+<p class="lead">Pi stores a session as a tree in one append-only JSONL file. This page reads <code>session-manager.ts</code> at commit 64dec65: the file layout and header, every entry type and what it is for, the leaf pointer that makes branching free, branch summaries, how the model's context is rebuilt from the tree with compaction and context edits, and the small write-path details that keep the file consistent. Includes a runnable port.</p>
+<div class="meta"><span>Runnable: pi_sessions.py</span></div></header>
+
+<p>Most harnesses store a conversation as a list. Pi stores it as a tree, and that one choice gives it branching, "edit an earlier message and try again", and side-trips that do not pollute the main line, all without ever rewriting the file. The <a href="#sessions">Sessions</a> primitive page argues for append-only logs in general; this page shows a complete, small implementation.</p>
+<blockquote><ol>
+<li><b>The file</b>: where it lives, the header, format versions</li>
+<li><b>Entry types</b>, and which ones reach the model</li>
+<li><b>The leaf pointer</b>: branching without rewriting</li>
+<li><b>Branch summaries</b> and extracting a branch</li>
+<li><b>Rebuilding the context</b> from the tree</li>
+<li><b>The write path</b>: lazy creation, rollback, and what is not done</li>
+<li><b>A runnable port</b>, and what to copy</li>
+</ol></blockquote>
+
+<h2>The file</h2>
+<p>Sessions live under <code>~/.pi/agent/sessions/</code>, in a directory named after an encoded form of the working directory, one file per session named <code>&lt;timestamp&gt;_&lt;sessionId&gt;.jsonl</code><span class="cite" data-r="1"></span>. Keying by directory means "continue the last session" naturally means "the last session in this project".</p>
+<p>The first line is a header: <code>type: "session"</code>, a format <code>version</code> (currently 3), the session <code>id</code>, a timestamp, the working directory, and an optional <code>parentSession</code> when the session was created from another one<span class="cite" data-r="1"></span>. Every line after that is an entry with an <code>id</code>, a <code>parentId</code> (null for a root) and a timestamp. Version 1 files had no ids; a migration added the id and parent structure when the tree design arrived<span class="cite" data-r="1"></span>, which is a reminder to put a version in any file format you expect to keep.</p>
+
+<h2>Entry types</h2>
+<table class="stack"><thead><tr><th>Type</th><th>Holds</th><th>Reaches the model?</th></tr></thead><tbody>
+<tr><td><code>message</code></td><td>A user, assistant or tool-result message (and some harness message kinds such as bash executions)</td><td>Yes</td></tr>
+<tr><td><code>model_change</code>, <code>thinking_level_change</code></td><td>Provider and model id; thinking level</td><td>No; they set state for the rebuild</td></tr>
+<tr><td><code>usage</code></td><td>Usage that does not belong to a message, such as cache warming, with a kind and an optional note</td><td>No</td></tr>
+<tr><td><code>compaction</code></td><td>Summary, <code>firstKeptEntryId</code>, <code>tokensBefore</code>, details (such as file lists), the summarizer's usage, and the complete prompt and tool state at the boundary</td><td>Yes, as the summary</td></tr>
+<tr><td><code>branch_summary</code></td><td>A summary of the branch you just left, and where you left it from</td><td>Yes</td></tr>
+<tr><td><code>context_edit</code></td><td>A target entry and a replacement, or null to hide it</td><td>Changes what the target contributes</td></tr>
+<tr><td><code>custom</code></td><td>Extension state, tagged with a custom type</td><td>No</td></tr>
+<tr><td><code>custom_message</code></td><td>An extension's message for the model</td><td>Yes, as a user message</td></tr>
+<tr><td><code>label</code>, <code>session_info</code></td><td>Bookmarks on entries; a display name</td><td>No</td></tr>
+</tbody></table>
+<p>The type list is from the source<span class="cite" data-r="1"></span>. Two design choices stand out. First, the split between <code>custom</code> (state an extension persists for itself, invisible to the model) and <code>custom_message</code> (content an extension injects into the model's context) is explicit, so an extension cannot accidentally leak its bookkeeping into the prompt. Second, a compaction entry stores the <b>system message</b> in force at its boundary: since the prompt itself is a log of patches (see <a href="#pi-prompt">System prompt and context</a>), compacting history must not lose the prompt history it contained.</p>
+
+<h2>The leaf pointer</h2>
+<p>The session keeps a pointer to the current <b>leaf</b>. Every append creates a child of the leaf and moves the leaf to it. <code>branch(id)</code> moves the leaf back to an earlier entry, so the next append starts a new branch; its doc comment states the guarantee: "Existing entries are not modified or deleted."<span class="cite" data-r="1"></span> <code>resetLeaf()</code> moves the pointer before the first entry, used when the user goes back to re-edit the very first message.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 240" role="img" aria-label="Pi session tree with two branches">
+<defs><marker id="ps1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Root: user message" data-d="parentId is null. Entries before the first conversation message (model, thinking level) also chain from here."><rect class="b" x="20" y="90" width="110" height="50" rx="8"/><text class="h" x="32" y="120">user</text></g>
+<g data-t="Shared prefix" data-d="Both branches share these entries on disk and, if the same bytes are sent, in the prompt cache."><rect class="b" x="160" y="90" width="110" height="50" rx="8"/><text class="h" x="172" y="120">assistant</text></g>
+<g data-t="Original branch" data-d="The path the session took first. It is never deleted; you can navigate back to it at any time."><rect class="bx" x="300" y="30" width="130" height="50" rx="8"/><text class="h" x="312" y="60">plan A …</text></g>
+<g data-t="Old leaf" data-d="Where the leaf pointed before branching."><rect class="bx" x="460" y="30" width="130" height="50" rx="8"/><text class="h" x="472" y="60">plan A failed</text></g>
+<g data-t="Branch summary" data-d="Appended as the first entry of the new branch when you navigate away, so the new branch knows what was tried."><rect class="a" x="300" y="150" width="130" height="50" rx="8"/><text class="h" x="312" y="180">branch summary</text></g>
+<g data-t="Current leaf" data-d="The next append becomes a child of this entry. The model's context is the path from the root to here."><rect class="t" x="460" y="150" width="130" height="50" rx="8"/><text class="h" x="472" y="180">plan B ← leaf</text></g>
+<path class="ln" d="M130 115H158" marker-end="url(#ps1)"/><path class="ln" d="M270 105L298 60" marker-end="url(#ps1)"/><path class="ln" d="M430 55H458" marker-end="url(#ps1)"/><path class="ln" d="M270 125L298 172" marker-end="url(#ps1)"/><path class="ln" d="M430 175H458" marker-end="url(#ps1)"/>
+</svg>
+<figcaption>Click each node. Both branches are in the same file; only the leaf pointer decides which one the model sees.</figcaption>
+</figure>
+
+<h2>Branch summaries and extracting a branch</h2>
+<p>Abandoning a branch loses whatever was learned on it, unless it is summarized. <code>branchWithSummary</code> moves the leaf and appends a <code>branch_summary</code> entry recording where you came from and what happened there<span class="cite" data-r="1"></span>. The summary itself is produced by <code>branch-summarization.ts</code>, which, in its own words, generates "a summary of the branch being left so context isn't lost" when navigating to a different point in the tree<span class="cite" data-r="2"></span>. The new branch then starts with knowledge of the failed attempt, without its tokens.</p>
+<p>A tree is awkward to share. <code>createBranchedSession(leafId)</code> writes a new session file containing only the path from the root to one leaf, with the new header's <code>parentSession</code> pointing back at the original<span class="cite" data-r="1"></span>. A comment records a subtlety: labels are real entries in the tree and later entries can be their children, so removing labels from the extracted path requires re-chaining the entries after them<span class="cite" data-r="1"></span>.</p>
+
+<h2>Rebuilding the context</h2>
+<p><code>buildSessionProjection</code> computes what the model sees, by walking from the leaf up to the root through <code>parentId</code> links and then applying, in order<span class="cite" data-r="1"></span>:</p>
+<ol class="walk">
+<li><b>Compaction</b>: if the path contains a compaction entry, everything before its <code>firstKeptEntryId</code> is replaced by the summary.</li>
+<li><b>Context edits</b>: each <code>context_edit</code> replaces its target's content or, with a null replacement, omits it.</li>
+<li><b>State entries</b>: the latest model and thinking-level changes on the path set the model and thinking level for the rebuilt session.</li>
+<li><b>Everything else</b> (labels, custom state, usage) is skipped.</li>
+</ol>
+<p>Because the projection is computed from the path, not stored, switching branches is just moving the pointer and rebuilding. Nothing about the old branch has to be undone.</p>
+
+<h2>The write path</h2>
+<ul>
+<li><b>Lazy creation.</b> A comment explains the rule: the file is created only once the session contains a user or assistant message, so opening and closing Pi without chatting leaves no file behind; starting at the user message rather than the first reply keeps the prompt on disk even if the first turn never completes<span class="cite" data-r="1"></span>.</li>
+<li><b>Exclusive create.</b> The first flush opens the file with exclusive-create semantics and writes the header and every buffered entry; later entries are appended one line each<span class="cite" data-r="1"></span>.</li>
+<li><b>Rollback on failure.</b> If writing an entry fails, the entry is removed from memory and the leaf is restored, because "an entry that was not written must not become the parent of later entries, or the file would hold entries pointing to a missing parent"<span class="cite" data-r="1"></span>.</li>
+<li><b>No fsync.</b> Appends are ordinary buffered writes; the code does not force each line to disk. For a CLI that is a reasonable trade: a power cut may lose the last line, and the rollback rule ensures the file never references a line that is missing. A multi-user service should fsync, as <code>mini_agent.py</code> does on the <a href="#agent-loop">Agent loop</a> page.</li>
+</ul>
+
+<h2>A runnable port</h2>
+<p><code>pi_sessions.py</code> implements the tree, the leaf pointer, branch summaries, context rebuilding with a context edit, lazy creation and rollback.</p>
+<pre data-lang="python" data-file="pi_sessions.py"><code>&quot;&quot;&quot;Pi&#x27;s session tree, ported from coding-agent/src/core/session-manager.ts.
+
+  * one JSONL file; line 1 is a header; every entry has id and parentId
+  * a LEAF pointer marks where the next entry attaches; branch(id) moves it,
+    so branching never rewrites or deletes anything
+  * the context sent to the model is the path root -&gt; leaf, with:
+      - the latest compaction entry replacing everything before firstKeptEntryId
+      - context_edit entries replacing or hiding a target entry
+      - labels, custom entries etc. ignored
+  * the file is created lazily, only once a user or assistant message exists,
+    with exclusive create; later entries are appended one line each
+  * if a write fails, the in-memory entry is rolled back so no later entry
+    can point at a parent that is missing from the file
+Run: python pi_sessions.py
+&quot;&quot;&quot;
+import json, os, tempfile, itertools
+
+class Session:
+    def __init__(self, path, cwd=&quot;/repo&quot;):
+        self.path, self.entries, self.by_id, self.leaf, self.flushed = path, [], {}, None, False
+        self.header = {&quot;type&quot;: &quot;session&quot;, &quot;version&quot;: 3, &quot;id&quot;: &quot;s1&quot;, &quot;cwd&quot;: cwd}
+        self._ids = (f&quot;e{n}&quot; for n in itertools.count(1))
+        self.fail_next_write = False
+
+    def _persist(self, e):
+        if self.fail_next_write:
+            self.fail_next_write = False; raise OSError(&quot;disk full&quot;)
+        if not self.flushed:
+            if not any(x[&quot;type&quot;] == &quot;message&quot; and x[&quot;role&quot;] in (&quot;user&quot;, &quot;assistant&quot;) for x in self.entries):
+                return                                     # setup-only sessions leave no file
+            with open(self.path, &quot;x&quot;) as f:                # exclusive create, like &quot;wx&quot;
+                for x in [self.header, *self.entries]: f.write(json.dumps(x) + &quot;\n&quot;)
+            self.flushed = True
+        else:
+            with open(self.path, &quot;a&quot;) as f: f.write(json.dumps(e) + &quot;\n&quot;)
+
+    def append(self, type_, **fields):
+        e = {&quot;type&quot;: type_, &quot;id&quot;: next(self._ids), &quot;parentId&quot;: self.leaf, **fields}
+        prev = self.leaf
+        self.entries.append(e); self.by_id[e[&quot;id&quot;]] = e; self.leaf = e[&quot;id&quot;]
+        try:
+            self._persist(e)
+        except OSError:
+            self.entries.pop(); del self.by_id[e[&quot;id&quot;]]; self.leaf = prev   # roll back
+            raise
+        return e[&quot;id&quot;]
+
+    def branch(self, from_id):  self.leaf = from_id
+    def branch_with_summary(self, from_id, summary):
+        frm = self.leaf; self.leaf = from_id
+        return self.append(&quot;branch_summary&quot;, fromId=frm, summary=summary)
+
+    def path_to_leaf(self, leaf=None):
+        out, cur = [], self.by_id.get(leaf or self.leaf)
+        while cur: out.append(cur); cur = self.by_id.get(cur[&quot;parentId&quot;])
+        return out[::-1]
+
+    def context(self):
+        path = self.path_to_leaf()
+        comp = next((e for e in reversed(path) if e[&quot;type&quot;] == &quot;compaction&quot;), None)
+        if comp:
+            keep_from = next(i for i, e in enumerate(path) if e[&quot;id&quot;] == comp[&quot;firstKeptEntryId&quot;])
+            path = [comp] + [e for e in path[keep_from:] if e is not comp]
+        edits = {e[&quot;targetId&quot;]: e[&quot;replacement&quot;] for e in path if e[&quot;type&quot;] == &quot;context_edit&quot;}
+        msgs = []
+        for e in path:
+            if e[&quot;type&quot;] == &quot;compaction&quot;: msgs.append(f&quot;[summary] {e[&#x27;summary&#x27;]}&quot;)
+            elif e[&quot;type&quot;] == &quot;branch_summary&quot;: msgs.append(f&quot;[left branch] {e[&#x27;summary&#x27;]}&quot;)
+            elif e[&quot;type&quot;] == &quot;message&quot;:
+                if e[&quot;id&quot;] in edits and edits[e[&quot;id&quot;]] is None: continue
+                text = edits.get(e[&quot;id&quot;]) or e[&quot;text&quot;]
+                msgs.append(f&quot;{e[&#x27;role&#x27;]}: {text}&quot;)
+        return msgs
+
+if __name__ == &quot;__main__&quot;:
+    d = tempfile.mkdtemp(); p = os.path.join(d, &quot;2026-12-08_s1.jsonl&quot;)
+    s = Session(p)
+    s.append(&quot;model_change&quot;, provider=&quot;anthropic&quot;, modelId=&quot;claude-opus&quot;)
+    print(&quot;after a setup entry, file exists:&quot;, os.path.exists(p))
+    a = s.append(&quot;message&quot;, role=&quot;user&quot;, text=&quot;Fix the TTL bug&quot;)
+    print(&quot;after the first user message, file exists:&quot;, os.path.exists(p))
+    b = s.append(&quot;message&quot;, role=&quot;assistant&quot;, text=&quot;Plan A: patch token.py&quot;)
+    c = s.append(&quot;message&quot;, role=&quot;toolResult&quot;, text=&quot;40,000 chars of test output&quot;)
+    s.append(&quot;context_edit&quot;, targetId=c, replacement=&quot;[test output trimmed: 2 failed]&quot;)
+    s.append(&quot;message&quot;, role=&quot;assistant&quot;, text=&quot;Plan A failed&quot;)
+    print(&quot;\nmain branch context:&quot;); [print(&quot;  &quot;, m) for m in s.context()]
+
+    s.branch_with_summary(b, &quot;Tried plan A; tests failed on session TTL&quot;)
+    s.append(&quot;message&quot;, role=&quot;user&quot;, text=&quot;Try plan B: fix the cache instead&quot;)
+    print(&quot;\nnew branch context (forked after entry&quot;, b + &quot;):&quot;); [print(&quot;  &quot;, m) for m in s.context()]
+
+    s.fail_next_write = True
+    try: s.append(&quot;message&quot;, role=&quot;assistant&quot;, text=&quot;lost&quot;)
+    except OSError as e: print(&quot;\nwrite failed:&quot;, e, &quot;| leaf rolled back to&quot;, s.leaf)
+    lines = open(p).read().splitlines()
+    print(f&quot;file: {len(lines)} lines, every entry&#x27;s parent present:&quot;,
+          all(json.loads(l).get(&quot;parentId&quot;) in {None, *[json.loads(x)[&#x27;id&#x27;] for x in lines[1:]]} for l in lines[1:]))
+</code></pre>
+<pre data-lang="text" data-file="output"><code>after a setup entry, file exists: False
+after the first user message, file exists: True
+
+main branch context:
+   user: Fix the TTL bug
+   assistant: Plan A: patch token.py
+   toolResult: [test output trimmed: 2 failed]
+   assistant: Plan A failed
+
+new branch context (forked after entry e3):
+   user: Fix the TTL bug
+   assistant: Plan A: patch token.py
+   [left branch] Tried plan A; tests failed on session TTL
+   user: Try plan B: fix the cache instead
+
+write failed: disk full | leaf rolled back to e8
+file: 9 lines, every entry&#x27;s parent present: True</code></pre>
+<p>The setup entry alone did not create a file; the first user message did. The context edit replaced 40,000 characters of test output with one line in the model's view while the original entry stayed in the file. Branching from entry e3 produced a context that shares the first two messages, includes the summary of the abandoned branch, and continues with plan B. The failed write left the leaf where it was, and every parent referenced in the file exists.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Entries with ids and parent ids; a leaf pointer; branching that never rewrites.</li>
+<li>Summarize a branch when leaving it.</li>
+<li>Separate extension state from extension content for the model.</li>
+<li>Store the prompt state inside compaction entries.</li>
+<li>Create files lazily; roll back in-memory state when a write fails; version the format.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/session-manager.ts">pi-mono: coding-agent/src/core/session-manager.ts</a>, commit 64dec65 (8 December 2026).</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/compaction/branch-summarization.ts">pi-mono: coding-agent/src/core/compaction/branch-summarization.ts</a>, commit 64dec65.</li>
+</ol>

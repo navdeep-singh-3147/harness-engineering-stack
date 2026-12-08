@@ -1,0 +1,123 @@
+<header class="ph"><div class="eb">Harnesses · OpenClaw</div><h1>OpenClaw</h1>
+<p class="lead">A self-hosted, always-on personal assistant you message on WhatsApp, Telegram, Slack, Discord, Signal, iMessage or a web chat. Its agent loop is Pi's core, embedded as a library. Everything around the loop, the part that makes it an assistant rather than a CLI, is a gateway: routing, scheduling, persistence and execution. This deep dive covers the gateway, a run in ten phases, session scope, timeouts, hooks and events, silent turns, memory, and the security model.</p>
+<div class="meta"><span>TypeScript, Node</span><span>Gateway + embedded Pi</span></div></header>
+
+<p class="thesis">The gateway is not the AI. It is the infrastructure that routes, schedules, persists and executes, with the model loop plugged in.</p>
+<p>One long-running gateway process holds every messaging connection and owns all session state; companion apps and remote nodes connect to it rather than keeping their own copies<span class="cite" data-r="1"></span><span class="cite" data-r="4"></span>. That single-owner rule is what makes the rest simple: there is exactly one place where a message is routed, one place where a run is queued, and one transcript per session.</p>
+
+<h2>Architecture</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 400" role="img" aria-label="OpenClaw gateway architecture">
+<defs><marker id="oc1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Channels" data-d="Adapters for messaging apps normalize inbound messages into one shape and send replies out. Exactly one gateway holds each messaging connection. Each channel has an allowlist and DM pairing."><rect class="b" x="20" y="20" width="170" height="220" rx="12"/><text class="h" x="36" y="44">Channels</text><text class="sm" x="36" y="70">WhatsApp</text><text class="sm" x="36" y="90">Telegram</text><text class="sm" x="36" y="110">Slack · Discord</text><text class="sm" x="36" y="130">Signal · iMessage</text><text class="sm" x="36" y="150">web chat</text><text class="sm" x="36" y="182">allowlists,</text><text class="sm" x="36" y="198">DM pairing</text></g>
+<g data-t="Gateway: routing and lanes" data-d="Resolves a session key (agent, channel, peer, scope), then queues the run on that session's lane (one at a time) and the global main lane (global concurrency cap). A queue mode decides what happens to a message that arrives mid-run."><rect class="t" x="230" y="20" width="250" height="100" rx="12"/><text class="h" x="246" y="44">Routing + lanes</text><text class="sm" x="246" y="68">session key → session lane (1)</text><text class="sm" x="246" y="86">→ main lane (≥8 runs)</text><text class="sm" x="246" y="104">queue mode for mid-run msgs</text></g>
+<g data-t="Embedded Pi loop" data-d="The Pi agent core runs in-process. Per run: resolve model and auth profile, assemble the sectioned system prompt, stream, run tool calls between rounds under the layered tool policy and exec approvals, possibly inside a Docker sandbox."><rect class="a" x="230" y="140" width="250" height="100" rx="12"/><text class="h" x="246" y="164">Embedded Pi loop</text><text class="sm" x="246" y="188">sectioned prompt, tool policy,</text><text class="sm" x="246" y="206">exec approvals, sandbox mode</text></g>
+<g data-t="Workspace files" data-d="Bootstrap files injected each run, each capped: AGENTS.md (operating instructions), SOUL.md (persona), TOOLS.md, IDENTITY.md, USER.md, HEARTBEAT.md. Memory: daily logs in memory/YYYY-MM-DD.md plus a curated MEMORY.md loaded only in private sessions."><rect class="bx" x="520" y="20" width="220" height="220" rx="12"/><text class="h" x="536" y="44">Workspace (files)</text><text class="sm" x="536" y="70">AGENTS.md · SOUL.md</text><text class="sm" x="536" y="90">TOOLS.md · IDENTITY.md</text><text class="sm" x="536" y="110">USER.md · HEARTBEAT.md</text><text class="sm" x="536" y="140">memory/YYYY-MM-DD.md</text><text class="sm" x="536" y="160">MEMORY.md (private only)</text><text class="sm" x="536" y="190">skills/ (index in prompt)</text></g>
+<g data-t="Time" data-d="Heartbeat (a periodic turn that reads HEARTBEAT.md and decides whether anything needs doing), cron jobs and webhooks start runs with no user message. Sessions can reset daily at a configured local hour or after inactivity."><rect class="r" x="20" y="280" width="220" height="100" rx="12"/><text class="h" x="36" y="304">Time</text><text class="sm" x="36" y="328">heartbeat · cron · webhooks</text><text class="sm" x="36" y="346">optional daily / idle reset</text></g>
+<g data-t="Transcripts and state" data-d="The gateway owns all session state. Transcripts are JSONL on disk; clients, apps and remote nodes read through the gateway rather than holding their own copy."><rect class="bx" x="270" y="280" width="210" height="100" rx="12"/><text class="h" x="286" y="304">Transcripts</text><text class="sm" x="286" y="328">JSONL per session,</text><text class="sm" x="286" y="346">owned by the gateway</text></g>
+<g data-t="Nodes and clients" data-d="Companion apps and remote nodes (a phone, another machine) connect to the gateway over a WebSocket protocol and can expose capabilities such as a camera or a shell back to it."><rect class="bx" x="520" y="280" width="220" height="100" rx="12"/><text class="h" x="536" y="304">Nodes + clients</text><text class="sm" x="536" y="328">WebSocket to the gateway</text></g>
+<path class="ln" d="M190 70H228" marker-end="url(#oc1)"/><path class="ln" d="M355 120V138" marker-end="url(#oc1)"/><path class="ln" d="M480 190H518" marker-end="url(#oc1)"/><path class="ln" d="M240 330L300 242" marker-end="url(#oc1)"/><path class="ln" d="M375 240V278" marker-end="url(#oc1)"/><path class="ln" d="M520 330L482 230" marker-end="url(#oc1)"/>
+</svg>
+<figcaption>Hub and spoke. Click a box. The only part that is "AI" is the amber one.</figcaption>
+</figure>
+
+<h2>What happens when a WhatsApp message arrives</h2>
+<ol class="walk">
+<li>The channel adapter normalizes the message and the gateway checks the sender against the channel allowlist<span class="cite" data-r="1"></span>.</li>
+<li>A session key is resolved, for example <code>agent:main:whatsapp:dm:+91…</code> under the per-channel-peer scope, and the run is queued on that session's lane (one at a time) and the main lane (a global cap)<span class="cite" data-r="2"></span>.</li>
+<li>If a run is already active for that session, the queue mode decides: <code>collect</code> it into a follow-up turn, <code>steer</code> the current run, run it as a separate <code>followup</code>, or <code>interrupt</code><span class="cite" data-r="1"></span>.</li>
+<li>The system prompt is assembled for the run: tooling and safety sections, the skills index, workspace info, a time zone without a live clock (for cache stability), the heartbeat contract, then the bootstrap files, each capped<span class="cite" data-r="2"></span>.</li>
+<li>The embedded Pi loop runs under the layered tool policy and exec approvals. With the <code>non-main</code> sandbox mode, group chats and sub-agents run in Docker while your private session does not<span class="cite" data-r="2"></span>.</li>
+<li>As the window fills, old tool results are pruned for the request; near the limit a silent turn flushes notes to today's memory file, then compaction writes a summary into the transcript<span class="cite" data-r="2"></span>.</li>
+<li>The reply goes out through the channel, after the outbound send policy.</li>
+</ol>
+<h2>A run in ten phases</h2>
+<p>The documentation describes the full lifecycle of one agent run<span class="cite" data-r="5"></span>. It is worth reading as a template for any gateway-style harness, because each phase answers a question a CLI never has to ask.</p>
+<table class="stack"><thead><tr><th>#</th><th>Phase</th><th>What happens</th><th>Why it matters</th></tr></thead><tbody>
+<tr><td>1</td><td>Intake</td><td>The <code>agent</code> call validates parameters, resolves the session, persists metadata and returns a run id immediately</td><td>Callers never block on a long run</td></tr>
+<tr><td>2</td><td>Session prep</td><td>Workspace resolved (sandboxed runs may be redirected), skills loaded or reused from a snapshot, settings prepared once per session, bootstrap files injected; the transcript writer claim is taken before streaming</td><td>One writer per session, enforced in storage</td></tr>
+<tr><td>3</td><td>Queueing</td><td>Turns are serialized per session before global capacity is admitted</td><td>Per-session order, global fairness</td></tr>
+<tr><td>4</td><td>Model resolution</td><td>Model, thinking and verbosity defaults, then model and auth profile</td><td>Per-agent models and credentials</td></tr>
+<tr><td>5</td><td>Prompt assembly</td><td>Base prompt, skills, bootstrap context and per-run overrides; model limits and a compaction reserve enforced</td><td>The window always has room to compact</td></tr>
+<tr><td>6</td><td>Streaming</td><td>Assistant and tool deltas stream out</td><td>Responsive chat UX</td></tr>
+<tr><td>7</td><td>Tool execution</td><td>Arguments validated against the schema; results sanitized for size and images</td><td>Bad calls fail fast; results stay within budget</td></tr>
+<tr><td>8</td><td>Compaction</td><td>Auto-compaction emits events and may retry the step</td><td>Observable, recoverable</td></tr>
+<tr><td>9</td><td>Reply</td><td>Final payload from text, optional reasoning and tool summaries</td><td>One message back to the channel</td></tr>
+<tr><td>10</td><td>Wait</td><td><code>agent.wait</code> returns ok, error or timeout with timestamps</td><td>Callers can poll without holding the run</td></tr>
+</tbody></table>
+
+<h2>Timeouts, and what a timeout means</h2>
+<p>An assistant has to tolerate long runs and slow providers without hanging forever. OpenClaw layers several timeouts<span class="cite" data-r="5"></span>:</p>
+<ul>
+<li><b>Run time</b>: 172,800 seconds (48 hours) per model attempt by default, with a fresh budget for each fallback model; 0 means unlimited.</li>
+<li><b>Model idle</b>: 120 seconds for cloud models and 300 for self-hosted ones, with a progress deadline at twice the idle window.</li>
+<li><b>Waiting</b>: <code>agent.wait</code> gives up after 30 seconds by default but does not stop the run.</li>
+<li><b>Stuck sessions</b>: a diagnostic flags a session as long-running after two minutes, and a watchdog looks for semantic stalls after at least five.</li>
+</ul>
+<p>The most important rule concerns tools. When a tool execution times out, the error says the outcome is <b>unknown</b>, and the caller should check the current state before repeating the operation; continuing is a new input, not an automatic replay<span class="cite" data-r="5"></span>. That is exactly the right semantics for side effects: a deploy that timed out may have succeeded. The <a href="#sessions">Sessions</a> page's store repairs dangling calls with the same "outcome unknown" wording.</p>
+
+<h2>Hooks and events</h2>
+<p>Plugins can hook nearly every phase: <code>before_model_resolve</code>, <code>before_prompt_build</code>, <code>before_agent_reply</code>, <code>before_tool_call</code> and <code>after_tool_call</code>, <code>before_compaction</code> and <code>after_compaction</code>, <code>tool_result_persist</code>, the message hooks (<code>message_received</code>, <code>message_sending</code>, <code>message_sent</code>), and session and gateway start and stop. A <code>before_tool_call</code> that returns <code>block</code>, or a <code>message_sending</code> that returns <code>cancel</code>, is terminal<span class="cite" data-r="5"></span>. Runs emit four event streams, <code>lifecycle</code>, <code>assistant</code>, <code>tool</code> and <code>compaction</code>, and once a run has ended or errored, later lifecycle events are suppressed<span class="cite" data-r="5"></span>.</p>
+<p>Notice <code>message_sending</code>: a hook on the <i>outbound</i> message, after the model has written it and before the channel sends it. That is the natural place for an outbound send policy, such as redacting secrets or blocking a message to an unexpected recipient, and it is the last chance to cut the "way out" leg of the trifecta.</p>
+
+<h2>Silent turns</h2>
+<p>An assistant that runs on a heartbeat or cron schedule needs a way to decide there is nothing to say. OpenClaw's convention is a final reply of exactly <code>NO_REPLY</code>, which is removed before delivery; external direct, group and channel turns may end silently, while subagents and internal sessions must produce a real result, and an empty final is recorded as a failure rather than silence<span class="cite" data-r="5"></span>. The distinction between "chose to say nothing" and "failed to say anything" is small and important: without it, a broken run looks like a quiet one.</p>
+
+<div class="note"><b>Interactive.</b> The queue-mode simulator on the <a href="#agent-loop">Agent loop</a> page shows the four modes on the same message stream, and <code>memory_search.py</code> on the <a href="#memory">Memory</a> page implements the hybrid search described below.</div>
+
+<h2>Reading the source</h2>
+<p>This section comes from the <code>openclaw/openclaw</code> repository at commit ba23dfcfb (8 December 2026)<span class="cite" data-r="7"></span>. The gateway is very large, over 15,000 non-test TypeScript files across 78 top-level modules, so rather than tour it, this section pulls out the decisions that the code makes concrete. A useful trick when reading it: the configuration help strings in <code>src/config/schema.help.*.ts</code> describe what each setting does, often with the reasoning, and they are the closest thing to a design document.</p>
+
+<h3>Four lanes, sized from the machine</h3>
+<p><code>gateway/server-lanes.ts</code> defines four command lanes: <code>main</code> for agent runs, <code>subagent</code>, <code>cron</code>, and <code>hookDispatch</code><span class="cite" data-r="7"></span>. Their widths come from configuration with defaults in <code>config/agent-limits.ts</code> and <code>config/cron-limits.ts</code>:</p>
+<table class="stack"><thead><tr><th>Lane</th><th>Default width</th><th>Notes</th></tr></thead><tbody>
+<tr><td><code>main</code></td><td>max(8, 4 × available CPU parallelism)</td><td>Agent runs across all sessions</td></tr>
+<tr><td><code>subagent</code></td><td>8 per spawning session</td><td>Also: at most 5 children per agent, spawn depth below 5, finished children archived after 60 minutes</td></tr>
+<tr><td><code>cron</code></td><td>Wide; 8 concurrent automation runs by default</td><td>Shares one budget with hook dispatch</td></tr>
+<tr><td><code>hookDispatch</code></td><td>Up to the cron width when hooks are on; 0 when off</td><td>One slot reserved inside the shared budget so hooks are never starved</td></tr>
+</tbody></table>
+<p>Two details are worth copying. The main lane scales with the host rather than being a fixed number, so the same configuration behaves sensibly on a laptop and a server. And cron and hooks share a budget with a <b>reservation</b>: background automation cannot starve event hooks, and hooks can borrow any free slots. A comment notes that the lanes and their shared group are published atomically, because setting them one at a time could briefly let each lane dispatch at full width before the group existed<span class="cite" data-r="7"></span>. That is the kind of race that only shows up under load.</p>
+<p>The four-mode queue is defined in the same help strings: <code>steer</code> injects the prompt into the active run, <code>followup</code> runs it later, <code>collect</code> batches compatible messages, and <code>interrupt</code> aborts the active run before starting the newest prompt<span class="cite" data-r="7"></span>. In a group chat, steering raises a question a CLI never meets: may another person steer a run started by someone with more permissions? OpenClaw's answer is a setting: by default, admitted human input in the same conversation may steer under the active turn's unchanged identity and permissions, and when that is disabled the other person's message becomes a separate queued turn instead<span class="cite" data-r="7"></span>.</p>
+
+<h3>Compaction and the memory flush, as configured</h3>
+<p>The compaction settings make the design explicit<span class="cite" data-r="7"></span>:</p>
+<ul>
+<li>Compaction replaces older history with one checkpoint that has fixed sections, a stated size budget, and <b>the user's own messages quoted verbatim</b>. Quoting the user rather than paraphrasing them is the strongest form of "never summarize constraints".</li>
+<li>It runs before a request that would not fit, keeps a <code>keepRecentTokens</code> budget of recent history, and has a progress-based timeout (default 180 seconds without progress, at most ten such windows) rather than a wall-clock one, so a slow but streaming summary is not killed.</li>
+<li>The <b>memory flush</b> runs an agentic memory write with the session's model before heavy compaction, triggered at a configurable distance below the compaction threshold, and also forced when the visible history exceeds a byte size, so it still fires when token counters are stale.</li>
+<li>An optional <b>idle compaction</b> handles a cost case most harnesses ignore: a large session (at least 150,000 prompt tokens) that returns after its prompt cache has expired is compacted using a summary made while the cache was still warm, instead of paying full price to re-read the whole history.</li>
+<li>Users can be told when compaction starts and ends, and when a memory flush failed and the reply continues in a degraded state; this is off by default.</li>
+</ul>
+
+<h3>Exec: four modes and a reviewer</h3>
+<p>Shell execution is governed by <code>tools.exec.mode</code>: <code>allowlist</code> (only commands approved by fixed rules), <code>ask</code> (a human reviews anything else), <code>auto</code> (a model-backed reviewer reviews misses before falling back to a human), or <code>full</code> (trusted local operation). The reviewer can be a separate, narrow model. <code>tools.exec.host</code> picks where commands run: the sandbox when available, the gateway host, or a remote node<span class="cite" data-r="7"></span>. Two hardening settings address known allowlist bypasses: <code>strictInlineEval</code> requires approval for interpreter one-liners such as <code>python -c</code> or <code>node -e</code>, because an allowlisted interpreter would otherwise run anything; and standing "allow always" grants for automations can be given an expiry in days<span class="cite" data-r="7"></span>. Project-local settings are sanitized by default, stripping the shell path and command prefix that a cloned repository could otherwise use to hijack execution<span class="cite" data-r="7"></span>.</p>
+
+<h2>Primitive by primitive</h2>
+<table class="stack"><thead><tr><th>Primitive</th><th>OpenClaw's choice</th></tr></thead><tbody>
+<tr><td>Loop</td><td>Pi agent core, in-process; current docs give a very long per-attempt timeout (172,800 s) because assistant runs can be long-lived (older write-ups say 600 s)<span class="cite" data-r="1"></span></td></tr>
+<tr><td>Context</td><td>Sectioned prompt; bootstrap files capped; skills as an index gated by frontmatter</td></tr>
+<tr><td>Compaction</td><td>Per-request pruning of old tool results; persistent compaction; pre-compaction memory flush</td></tr>
+<tr><td>Memory</td><td>Daily logs plus curated MEMORY.md (private sessions only); hybrid search, ~70/30 vector/BM25, ~400-token chunks with 80 overlap<span class="cite" data-r="3"></span></td></tr>
+<tr><td>Safety</td><td>A perimeter: allowlists, tool policy, exec approvals, Docker sandbox modes off / non-main / all, scoped per session, agent or shared</td></tr>
+<tr><td>Orchestration</td><td>Four lanes sized from the host; sub-agents with restricted tools and an optional cheaper model; up to 5 children per agent, spawn depth below 5</td></tr>
+<tr><td>Time</td><td>Heartbeat, cron, webhooks; optional daily or idle session reset</td></tr>
+</tbody></table>
+
+<h2>The security question</h2>
+<p>OpenClaw's model is a perimeter: decide who may talk to the agent, which tools each context gets, and which contexts are sandboxed. That is simple to reason about, but it trusts everything inside the line. Work through it: an unsandboxed group chat contains a prompt-injected message. What can it reach? Private memory is excluded from group contexts by design; the shell is not, unless the sandbox mode covers groups. This is the lethal trifecta from the <a href="#permissions">Permissions</a> page in a concrete setting.</p>
+
+<h2>Steal this</h2>
+<ul><li>Session keys that encode scope (agent, channel, peer), with a documented choice of DM scopes<span class="cite" data-r="6"></span>.</li><li>Tool timeouts reported as unknown outcomes, never replayed automatically.</li><li>An outbound <code>message_sending</code> hook as the last gate on the way out.</li><li>NO_REPLY versus empty: silence is a decision, emptiness is a failure.</li><li>Lanes: per-session serialization plus a global cap sized from the machine, with a reserved slot for hooks.</li><li>Quote the user verbatim in compaction checkpoints.</li><li>Idle compaction from a warm-cache summary.</li><li>Strict approval for interpreter one-liners; expiring standing grants.</li><li>Queue modes for messages that arrive mid-run.</li><li>The pre-compaction memory flush.</li><li>"No private memory in group contexts."</li></ul>
+<h2>How to study it further</h2>
+<p>Read the architecture page in the docs, then the community gateway deep dive. Run a local gateway with one channel, send two messages quickly, and watch the lane and queue behaviour in the logs.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/architecture.md">Gateway architecture</a>. Documentation, 2026.</li>
+<li><a href="https://practiceoverflow.substack.com/p/deep-dive-into-the-openclaw-gateway">Deep dive into the OpenClaw gateway</a>. Practice Overflow, 2026.</li>
+<li><a href="https://gist.github.com/royosherove/971c7b4a350a30ac8a8dad41604a95a0">OpenClaw architecture deep dive</a>. Gist, 2026.</li>
+<li><a href="https://www.atlantic.net/cloud-platform/openclaw-architecture/">OpenClaw architecture</a>. Atlantic.net, 2026.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/agent-loop.md">Agent loop</a>. Documentation, 2026.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/session.md">Sessions</a>. Documentation, 2026.</li>
+<li><a href="https://github.com/openclaw/openclaw">openclaw/openclaw source code</a>, commit ba23dfcfb (8 December 2026): <code>src/gateway/server-lanes.ts</code>, <code>src/config/agent-limits.ts</code>, <code>src/config/cron-limits.ts</code>, <code>src/config/schema.help.agents.ts</code>, <code>schema.help.automation.ts</code>, <code>schema.help.runtime.ts</code>.</li>
+</ol>

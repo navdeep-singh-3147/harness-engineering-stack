@@ -1,0 +1,102 @@
+<header class="ph"><div class="eb">Get started</div><h1>The mental model</h1>
+<p class="lead">The model proposes; the harness disposes. This page builds the picture every other page relies on: what the model actually is, what the harness adds, the eight primitives every harness is made of, and three claims about harnesses that you should test rather than trust.</p>
+<div class="meta"><span>1 interactive diagram</span></div></header>
+
+<h2>The contractor with amnesia</h2>
+<p>Picture a brilliant contractor who can build anything, but who wakes up every few minutes with no memory of what came before. They see only the clipboard you hand them. They cannot touch a tool; they write a request on the clipboard ("run the saw on board 4") and a site office carries it out and writes back the result ("cut, 2.4 m"). You hand the clipboard back, they write the next request, and this continues until they write "done".</p>
+<p>The contractor is the <b>model</b>. The site office is the <b>harness</b>. Everything that makes the contractor useful on a long job is the office's work: what goes on the clipboard each time, which requests are carried out, which doors stay locked no matter what is asked, what goes in the site log, and who inspects the result.</p>
+<table class="stack"><thead><tr><th>At the building site</th><th>In an agent system</th></tr></thead><tbody>
+<tr><td>The contractor, brilliant but forgetful</td><td>The <b>model</b>: a stateless function from tokens to tokens</td></tr>
+<tr><td>The clipboard handed over each time</td><td>The <b>context window</b>: the exact tokens sent on one call</td></tr>
+<tr><td>"Run the saw on board 4"</td><td>A <b>tool call</b>: structured output naming a tool and arguments</td></tr>
+<tr><td>The office doing it and writing back the result</td><td><b>Tool execution</b> and the <b>tool result</b></td></tr>
+<tr><td>Handing the clipboard back until "done"</td><td>The <b>agent loop</b></td></tr>
+<tr><td>Locked doors, a fenced yard</td><td>The <b>sandbox</b>, enforced by the operating system</td></tr>
+<tr><td>"Ask the owner before demolishing anything"</td><td>The <b>approval policy</b></td></tr>
+<tr><td>The site log and the job folder</td><td>The <b>session log</b> and <b>memory</b></td></tr>
+<tr><td>Helpers sent to measure rooms</td><td><b>Subagents</b> with their own clipboards</td></tr>
+<tr><td>The building inspector</td><td><b>Evals</b> and <b>traces</b></td></tr>
+</tbody></table>
+
+<h2>Three facts that explain almost everything</h2>
+<h3>1. The model is stateless</h3>
+<p>Each API call starts from nothing. If the agent "remembers" on turn 40 that you prefer <code>pnpm</code>, it is because the harness put that fact into the context of call 40, either because it was still in the history or because a memory system injected it. When an agent forgets an instruction, the first question is always: <i>was it in the context on that call, and where?</i> This is why the sessions page insists that everything the model saw must be reconstructable from a log.</p>
+<h3>2. The model only proposes</h3>
+<p>A tool call is text that matches a schema. Nothing happens until the harness decides to run it. That decision point is where policy, approvals, sandboxing, budgets, logging and error handling live. It is also why a prompt-injected model is dangerous only to the extent the harness lets its proposals through: Anthropic's Claude Code, for example, delivers its CLAUDE.md instructions as a user message rather than system content, accepts that compliance with them is probabilistic, and relies on deny-first permission rules for anything that must be deterministic<span class="cite" data-r="1"></span>.</p>
+<h3>3. The context window is a budget with two prices</h3>
+<p>The first price is <b>attention</b>. Accuracy degrades gradually as the window grows: models stay capable at long context but lose precision at retrieving one fact and at long-range reasoning, so Anthropic recommends treating context as a finite resource with diminishing returns<span class="cite" data-r="2"></span>. The second price is <b>money and latency</b>: every token is billed and processed on every call unless it is a prompt-cache hit. Almost every design question in a harness is a question about how to spend this budget.</p>
+
+<h2>Prompt, context, harness</h2>
+<p>Three kinds of engineering are often blurred. Keep them apart, because they answer different questions and fail differently.</p>
+<table class="stack"><thead><tr><th>Discipline</th><th>Question</th><th>Typical artifacts</th><th>Typical failure</th></tr></thead><tbody>
+<tr><td>Prompt engineering</td><td>How should this one instruction be worded?</td><td>A system prompt, a few-shot example</td><td>An ambiguous instruction</td></tr>
+<tr><td>Context engineering</td><td>Which tokens should the model see on this call?</td><td>Prompt tiers, retrieval, compaction, skills</td><td>The right fact was not in the window, or was buried</td></tr>
+<tr><td>Harness engineering</td><td>What should the system prevent, measure and correct?</td><td>Loop, sandbox, policy, logs, evals, docs structure, linters</td><td>No timeout, no sandbox, no way to reproduce a bug</td></tr>
+</tbody></table>
+<p>OpenAI's Codex team describes the shift in a team that wrote a product with roughly a million lines of agent-written code: the engineers' job became designing environments, specifying intent and building feedback loops, not writing code<span class="cite" data-r="3"></span>. Context engineering asks what the agent should see; harness engineering asks what the system should prevent, measure and correct.</p>
+
+<h2>The eight primitives</h2>
+<p>Every harness is a particular set of answers to eight questions. Click a box for the question it answers and where these docs cover it.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 420" role="img" aria-label="The model at the centre, surrounded by eight harness primitives">
+<defs><marker id="mm1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<rect class="g" x="16" y="16" width="728" height="388" rx="18"/><text class="h" x="36" y="44">The harness</text><text class="sm" x="36" y="62">everything that is not the model's weights</text>
+<g data-t="Model" data-d="A stateless function from tokens to tokens. It decides what to do next given exactly the context it receives on this call, and nothing else."><rect class="b" x="300" y="160" width="160" height="100" rx="50"/><text class="h" x="380" y="205" text-anchor="middle">Model</text><text class="sm" x="380" y="224" text-anchor="middle">proposes the next action</text></g>
+<g data-t="1 · Agent loop" data-d="When does the model run and when does it stop? Steps, turns, termination, retries, streaming, parallel tools, mid-turn input. Page: The agent loop."><rect class="t" x="56" y="88" width="196" height="54" rx="10"/><text class="h" x="154" y="111" text-anchor="middle">1 · Agent loop</text><text class="sm" x="154" y="129" text-anchor="middle">when it runs, when it stops</text></g>
+<g data-t="2 · Context" data-d="Which tokens does the model see on this call, in what order, and what does that cost? Pages: Context engineering, Prompt caching, Compaction."><rect class="t" x="282" y="88" width="196" height="54" rx="10"/><text class="h" x="380" y="111" text-anchor="middle">2 · Context</text><text class="sm" x="380" y="129" text-anchor="middle">what it sees on each call</text></g>
+<g data-t="3 · Memory" data-d="What survives a closed window or a new session, who writes it, and when is it read? Page: Memory."><rect class="t" x="508" y="88" width="196" height="54" rx="10"/><text class="h" x="606" y="111" text-anchor="middle">3 · Memory</text><text class="sm" x="606" y="129" text-anchor="middle">what outlives the window</text></g>
+<g data-t="4 · Tools" data-d="What can the model ask to do, how is each action described, and how does data flow back? Page: Tools and the action interface."><rect class="a" x="56" y="183" width="196" height="54" rx="10"/><text class="h" x="154" y="206" text-anchor="middle">4 · Tools</text><text class="sm" x="154" y="224" text-anchor="middle">what it can ask to do</text></g>
+<g data-t="5 · Sandbox and permissions" data-d="What is the agent able to do whatever it asks, and when must a human confirm? Pages: Sandboxing, Permissions and approvals."><rect class="r" x="508" y="183" width="196" height="54" rx="10"/><text class="h" x="606" y="206" text-anchor="middle">5 · Sandbox, permissions</text><text class="sm" x="606" y="224" text-anchor="middle">what it is able to do</text></g>
+<g data-t="6 · Orchestration" data-d="How is work split across agents, queues and time: subagents, lanes, heartbeats, cron, long-running work. Page: Orchestration."><rect class="bx" x="56" y="278" width="196" height="54" rx="10"/><text class="h" x="154" y="301" text-anchor="middle">6 · Orchestration</text><text class="sm" x="154" y="319" text-anchor="middle">agents, queues, time</text></g>
+<g data-t="7 · Sessions" data-d="What is the source of truth, and can you resume, fork and replay? Page: Sessions and durability."><rect class="bx" x="282" y="278" width="196" height="54" rx="10"/><text class="h" x="380" y="301" text-anchor="middle">7 · Sessions</text><text class="sm" x="380" y="319" text-anchor="middle">source of truth, replay</text></g>
+<g data-t="8 · Evals and traces" data-d="How do you know it works, and that a change helped? Traces, benchmarks, statistics, the ratchet. Page: Observability and evals."><rect class="bx" x="508" y="278" width="196" height="54" rx="10"/><text class="h" x="606" y="301" text-anchor="middle">8 · Evals and traces</text><text class="sm" x="606" y="319" text-anchor="middle">how we know it works</text></g>
+<path class="ln" d="M380 142V158" marker-end="url(#mm1)"/><path class="ln" d="M252 210H298" marker-end="url(#mm1)"/><path class="ln" d="M462 210H506" marker-end="url(#mm1)"/><path class="ln" d="M380 262V276" marker-end="url(#mm1)"/><path class="ln dash" d="M252 115C285 135 292 155 312 172" marker-end="url(#mm1)"/><path class="ln dash" d="M508 115C475 135 468 155 448 172" marker-end="url(#mm1)"/>
+<text class="sm" x="36" y="372">The loop drives the model and context feeds it; tools and the sandbox carry its intent into the world;</text><text class="sm" x="36" y="388">every step lands in the session log that evals read.</text>
+</svg>
+<figcaption>Arrows show the direction of control. Memory feeds context; orchestration starts more loops; sessions and evals observe everything.</figcaption>
+</figure>
+<p>Two of these boxes are each split into several pages because they carry the most design weight. Context gets three (assembly, caching, compaction) and safety gets two (sandboxing, permissions).</p>
+
+<h2>Where the code in a harness actually goes</h2>
+<p>The loop is the part everyone draws and the part that matters least. The 2026 source analysis of Claude Code estimated that only about 1.6% of its code is decision logic, with the remaining 98.4% operational harness: permissions, compaction, extensibility, persistence and recovery<span class="cite" data-r="1"></span>. Its authors read this as a design stance: the harness should create the conditions for the model's judgment rather than replace it with hard-coded flows. Whether or not you agree, it tells you where the engineering effort will go in your own harness.</p>
+<figure>
+<svg viewBox="0 0 760 120" role="img" aria-label="Share of Claude Code that is decision logic versus harness">
+<rect x="20" y="40" width="720" height="34" rx="6" style="fill:var(--tW);stroke:var(--tA)"/><rect x="20" y="40" width="12" height="34" rx="3" style="fill:var(--bA)"/>
+<text class="h" x="40" y="32">≈1.6% decision logic</text><text class="h" x="740" y="32" text-anchor="end">≈98.4% operational harness</text>
+<text class="sm" x="20" y="100">Estimate from the source analysis of Claude Code v2.1.88; the ratio, not the decimal, is the point.</text>
+</svg>
+</figure>
+
+<h2>Three claims to test, not trust</h2>
+<h3>Claim 1: the loop is a commodity</h3>
+<p>Every harness in these docs runs the same while-loop. Pi's agent core is deliberately small<span class="cite" data-r="4"></span>; DeepSeek Harness makes the loop a replaceable plugin<span class="cite" data-r="5"></span>. Differentiation comes from everything around the loop. Treat any architecture diagram that is mostly loop as incomplete.</p>
+<h3>Claim 2: the harness matters, but by how much is disputed</h3>
+<p>One survey of leaderboard entries and studies reported the same model moving 10 to 44 points in task success between harnesses, with cost per successful task changing up to sevenfold<span class="cite" data-r="6"></span>. A controlled study of 21 model–harness pairs (Claude Code, Codex CLI and Pi) found the average harness effect on success stayed within about ±2% on SWE-bench Lite and about ±5% on Terminal-Bench 2.0, while cost differed substantially<span class="cite" data-r="7"></span>. Both can be true: leaderboard gaps mix in infrastructure, budgets and tuning; controlled experiments isolate the harness. Reconciling them carefully is one of the most useful things you can publish (see <a href="#research">Research program</a>).</p>
+<h3>Claim 3: prompts advise, code enforces</h3>
+<p>"Never delete files" in a prompt is a request the model will usually honour. A filesystem mounted read-only is a fact. DeepSeek's documentation says it plainly: a system-prompt instruction is not an enforced boundary<span class="cite" data-r="8"></span>. Every safety property you care about must be implemented below the model.</p>
+
+<h2>A method for reading any harness</h2>
+<p>When you meet a new harness, answer these eight questions in order. The <a href="#compare">Side by side</a> page does exactly this for six harnesses.</p>
+<ol>
+<li><b>Loop:</b> what ends a turn? What happens on a 429, a too-long prompt, a user interrupt?</li>
+<li><b>Context:</b> what is in the window, in what order, and what can change mid-session?</li>
+<li><b>Compaction:</b> what happens at 80% full, and what is never removed?</li>
+<li><b>Memory:</b> what files persist, who writes them, when are they loaded?</li>
+<li><b>Tools:</b> how many, how described, how do large results come back?</li>
+<li><b>Safety:</b> what enforces limits at the OS level, and what only asks?</li>
+<li><b>Orchestration:</b> can it spawn agents, how deep, how are results returned?</li>
+<li><b>Sessions and evals:</b> what is the source of truth, and can you replay a bad run?</li>
+</ol>
+<div class="keys"><h4>Key takeaways</h4><ul><li>The model is a stateless proposer; the harness decides what it sees, what runs and what is recorded.</li><li>Prompt, context and harness engineering answer different questions.</li><li>Eight questions define a harness; most of its code is not the loop.</li><li>Enforcement lives below the model.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Liu, Zhao, Shang, Shen. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code: The Design Space of Today's and Future AI Agent Systems</a>. arXiv 2604.14228, 2026.</li>
+<li>Anthropic. <a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">Effective context engineering for AI agents</a>.</li>
+<li>Ryan Lopopolo, OpenAI. <a href="https://openai.com/index/harness-engineering/">Harness engineering: leveraging Codex in an agent-first world</a>. February 2026.</li>
+<li>ZenML LLMOps Database. <a href="https://zenml.io/llmops-database/building-pi-a-minimal-extensible-coding-agent-framework">Building Pi: a minimal, extensible coding agent framework</a>.</li>
+<li>Habr. <a href="https://habr.com/en/articles/1070958/">DeepSeek Harness architecture</a>. 2026.</li>
+<li>Keyhole Software. <a href="https://keyholesoftware.com/ai-harness-benchmarks-task-success-cost-speed-and-reliability-by-agent-harness/">AI harness benchmarks: task success, cost, speed and reliability by agent harness</a>. October 2026.</li>
+<li>Arena. <a href="https://arena.ai/blog/coding-agents-harness-tax/">Coding agents and the harness tax</a>. 2026.</li>
+<li>DataCamp. <a href="https://www.datacamp.com/blog/what-is-deepseek-harness">What is DeepSeek Harness?</a> 2026.</li>
+</ol>

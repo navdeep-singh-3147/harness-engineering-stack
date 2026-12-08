@@ -1,0 +1,184 @@
+<header class="ph"><div class="eb">Pi · System prompt and context</div><h1>Pi: system prompt and context</h1>
+<p class="lead">What Pi actually sends as its system prompt, section by section; how it finds AGENTS.md and CLAUDE.md files from the global directory down through every ancestor; how a project can replace or extend the prompt; how skills are listed; and the design that lets the prompt change mid-session without breaking the cache: system messages as a replayable log of section patches. Read from <code>system-prompt.ts</code>, <code>resource-loader.ts</code>, <code>skills.ts</code> and pi-ai's <code>SystemMessage</code> at commit 64dec65.</p>
+<div class="meta"><span>Runnable: pi_prompt.py</span></div></header>
+
+<p>Pi's launch post made the system prompt famous for being short, under a thousand tokens<span class="cite" data-r="1"></span>. Short is only half the story. The other half is structural: the prompt is a set of named, independently replaceable sections, and changes to it are recorded in the transcript as messages, not applied as edits. That structure is what lets Pi add a skill or a tool in the middle of a session without invalidating the prompt cache, and it is the most transferable idea on this page.</p>
+<blockquote><ol>
+<li><b>The sections</b>, in order, with their real text</li>
+<li><b>Project context</b>: which files are loaded, from where, in what order</li>
+<li><b>Replacing and extending</b> the prompt: SYSTEM.md and APPEND_SYSTEM.md</li>
+<li><b>Skills</b> as an index</li>
+<li><b>Changing the prompt mid-session</b>: system messages as patches</li>
+<li><b>A runnable model</b>, and what to copy</li>
+</ol></blockquote>
+
+<h2>The sections</h2>
+<p><code>buildSystemPromptSections</code> returns an ordered map. Every section except the first is wrapped in a tag with its own name, "so the model can match later updates to it"<span class="cite" data-r="2"></span>.</p>
+<table class="stack"><thead><tr><th>Section</th><th>Content</th></tr></thead><tbody>
+<tr><td><code>preamble</code> (untagged)</td><td>"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code." Replaced entirely by a custom prompt if one is configured.</td></tr>
+<tr><td><code>&lt;tools&gt;</code></td><td>One line per visible tool, from each tool's snippet, then "Additional tools may be available."</td></tr>
+<tr><td><code>&lt;rules&gt;</code></td><td>Deduplicated bullets: a bash-for-search rule when no search tools are loaded, each tool's guidelines, configured guidelines, then "Be concise in your responses" and "Show file paths clearly when working with files"</td></tr>
+<tr><td><code>&lt;docs&gt;</code></td><td>Paths to Pi's own README, docs and examples, with instructions to read them only when asked about the harness itself, and a topic-to-file map</td></tr>
+<tr><td><code>&lt;addendum&gt;</code></td><td>Appended user configuration, if any</td></tr>
+<tr><td><code>&lt;project_context&gt;</code></td><td>"Project-specific instructions and guidelines:" followed by each context file in <code>&lt;project_instructions path="…"&gt;</code></td></tr>
+<tr><td><code>&lt;skills&gt;</code></td><td>The skills index (below)</td></tr>
+<tr><td><code>&lt;cwd&gt;</code></td><td>The working directory, with forward slashes</td></tr>
+</tbody></table>
+<p>The <code>docs</code> section is a nice touch: it lets the user ask Pi how to write an extension for Pi, and the model knows exactly which local files to read, without any of that documentation costing tokens on normal turns<span class="cite" data-r="2"></span>. Extensions can add their own sections by name, which must be lowercase identifiers<span class="cite" data-r="2"></span>.</p>
+<p>Notice what is <i>not</i> in the prompt: no date or time, no git status, no environment dump. Volatile information would change the prompt on every call. The bash tool's guideline points the model at <code>PI_*</code> environment variables instead, so the model can look up session details with a command when it needs them<span class="cite" data-r="3"></span>.</p>
+
+<h2>Project context</h2>
+<p><code>loadProjectContextFiles</code> in <code>resource-loader.ts</code> builds the list of instruction files<span class="cite" data-r="4"></span>:</p>
+<ol class="walk">
+<li><b>Global first.</b> A context file in Pi's agent directory (your user-level instructions) is loaded first.</li>
+<li><b>Then every ancestor of the working directory</b>, walking up to the filesystem root, and ordered from the root down, so the most specific file comes last and wins any conflict.</li>
+<li><b>One file per directory</b>, chosen by priority: <code>AGENTS.override.md</code>, then <code>AGENTS.md</code>, <code>AGENTS.MD</code>, <code>CLAUDE.md</code>, <code>CLAUDE.MD</code>. Pi reads Claude Code's file name too, so a repository set up for one harness works with the other.</li>
+<li><b>No duplicates, no shadowed files.</b> Paths already seen are skipped, and a comment explains a subtle case: in a git worktree whose AGENTS.md is a symlink to the main repository's file, comparing the directory's real path rather than the file's prevents loading the same instructions twice<span class="cite" data-r="4"></span>.</li>
+<li>A byte-order mark at the start of a file is stripped.</li>
+</ol>
+
+<h2>Replacing and extending the prompt</h2>
+<p>Two files give users full control without code<span class="cite" data-r="4"></span>:</p>
+<ul>
+<li><code>SYSTEM.md</code> replaces the default preamble. Pi looks in the project's config directory first, but <b>only if the project is trusted</b>, then in the global agent directory.</li>
+<li><code>APPEND_SYSTEM.md</code> adds text after the defaults, with the same lookup and the same trust check.</li>
+</ul>
+<p>The trust check matters: a cloned repository that ships a <code>SYSTEM.md</code> could otherwise replace your agent's instructions entirely. See <a href="#pi-safety">Trust and safety</a>. Extensions have one more, stronger option: a <code>before_agent_start</code> handler can force an exact full prompt, which bypasses the sections entirely<span class="cite" data-r="2"></span>.</p>
+
+<h2>Skills as an index</h2>
+<p>Skills are never loaded into the prompt. <code>formatSkillsForPrompt</code> writes a short instruction and an index<span class="cite" data-r="5"></span>:</p>
+<pre data-lang="text" data-file="skills section (from skills.ts)"><code>The following skills provide specialized instructions for specific tasks.
+Use the read tool to load a skill's file when the task matches its description.
+Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.
+
+&lt;available_skills&gt;
+  &lt;skill&gt;
+    &lt;name&gt;…&lt;/name&gt;
+    &lt;description&gt;…&lt;/description&gt;
+    &lt;location&gt;/path/to/SKILL.md&lt;/location&gt;
+  &lt;/skill&gt;
+&lt;/available_skills&gt;</code></pre>
+<p>Three details: the instruction names whichever reading tool is actually loaded (read, or bash if read is disabled); skills marked to disable model invocation are left out; and names and descriptions are XML-escaped, so a skill description cannot inject tags into the prompt<span class="cite" data-r="5"></span>. This is the progressive-disclosure pattern from the <a href="#context">Context</a> page in its simplest form.</p>
+
+<h2>Changing the prompt mid-session</h2>
+<p>Here is the problem every harness meets. The user installs a skill, enables a tool, or edits AGENTS.md during a session. The prompt must change. If you rewrite the system prompt, the prompt cache is invalidated from the very first token, and the next call pays full price for the whole conversation (see <a href="#caching">Caching</a>).</p>
+<p>Pi's answer is in pi-ai's <code>SystemMessage</code> type. Its documentation comment describes the model<span class="cite" data-r="6"></span>: the leading system message is the system prompt; <b>later system messages change it</b>. Their <code>content</code> adds instructions from that point on, their <code>sections</code> replace sections by name (with <code>null</code> removing one), and <code>toolsAdded</code> and <code>toolsRemoved</code> change the tool set. Replaying every system message in order yields the current prompt and tools.</p>
+<p>The coding agent computes the change with <code>diffSystemPromptSections</code>: compare the sections the model already has, replayed from the transcript, with the desired ones, and emit only what changed or disappeared<span class="cite" data-r="2"></span>. How the patch reaches the model then depends on the provider: providers that accept system messages mid-conversation receive each one in place, rendered as "Updated system prompt section "name": …" or "Removed system prompt section "name"."; providers that do not are sent a leading system message rebuilt from the replayed state<span class="cite" data-r="6"></span>. On the first kind, the cached prefix survives every change; on the second, you pay for one rebuild, but the transcript stays an honest record of when each change happened.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 210" role="img" aria-label="System prompt as patches in the transcript">
+<defs><marker id="pp1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Leading system message" data-d="All sections and the full tool set at session start. Never edited afterwards, so it stays a stable cached prefix."><rect class="b" x="20" y="30" width="170" height="70" rx="10"/><text class="h" x="34" y="58">system (leading)</text><text class="sm" x="34" y="80">all sections + tools</text></g>
+<g data-t="Conversation" data-d="Ordinary user, assistant and tool-result messages."><rect class="bx" x="210" y="30" width="120" height="70" rx="10"/><text class="h" x="224" y="70">messages …</text></g>
+<g data-t="System update: skills" data-d="A later system message with sections: {skills: '…'} and toolsAdded if needed. Rendered in place as 'Updated system prompt section skills'."><rect class="a" x="350" y="30" width="150" height="70" rx="10"/><text class="h" x="364" y="58">system patch</text><text class="sm" x="364" y="80">skills updated</text></g>
+<g data-t="More conversation" data-d="The model now sees the updated prompt from this point on."><rect class="bx" x="520" y="30" width="100" height="70" rx="10"/><text class="h" x="534" y="70">messages …</text></g>
+<g data-t="System update: removal" data-d="sections: {project_context: null} removes a section, for example when AGENTS.md is deleted."><rect class="a" x="640" y="30" width="100" height="70" rx="10"/><text class="h" x="650" y="58">patch</text><text class="sm" x="650" y="80">ctx removed</text></g>
+<g data-t="Replayed state" data-d="Replaying all system messages in order gives the current prompt and tools. Providers without mid-conversation system messages receive this rebuilt as the leading message."><rect class="t" x="200" y="140" width="360" height="50" rx="10"/><text class="h" x="216" y="170">replay in order → current prompt and tools</text></g>
+<path class="ln" d="M190 65H208" marker-end="url(#pp1)"/><path class="ln" d="M330 65H348" marker-end="url(#pp1)"/><path class="ln" d="M500 65H518" marker-end="url(#pp1)"/><path class="ln" d="M620 65H638" marker-end="url(#pp1)"/><path class="ln dash" d="M380 100V138" marker-end="url(#pp1)"/>
+</svg>
+<figcaption>Click each block.</figcaption>
+</figure>
+
+<h2>A runnable model</h2>
+<p><code>pi_prompt.py</code> builds the sections, appends two patches (a skill added, then the project file removed), replays them, and checks that the leading message never changed.</p>
+<pre data-lang="python" data-file="pi_prompt.py"><code>&quot;&quot;&quot;Pi&#x27;s system prompt as a replayable log, ported from pi-ai&#x27;s SystemMessage and
+coding-agent/src/core/system-prompt.ts.
+
+  * the prompt is an ordered map of named sections; every section except the
+    untagged preamble is wrapped in a tag of its own name
+  * a change is NOT an edit of the first message: it is a later system message
+    carrying only the changed sections (None removes one) and tools added/removed
+  * replaying every system message in order gives the current prompt and tools
+  * providers that accept mid-conversation system messages get the update in
+    place (&quot;Updated system prompt section ...&quot;), so the cached prefix survives;
+    others must rebuild the leading message from the replayed state
+Run: python pi_prompt.py
+&quot;&quot;&quot;
+SKILLS_HEADER = (&quot;The following skills provide specialized instructions for specific tasks.\n&quot;
+                 &quot;Use the read tool to load a skill&#x27;s file when the task matches its description.&quot;)
+
+def build_sections(cwd, tools, context_files, skills):
+    s = {&quot;preamble&quot;: &quot;You are a coding assistant running inside pi, a coding agent harness. &quot;
+                     &quot;Help users inspect files, run commands, and modify code.&quot;,
+         &quot;tools&quot;: &quot;\n&quot;.join(f&quot;- {n}: {snip}&quot; for n, snip in tools) + &quot;\n\nAdditional tools may be available.&quot;,
+         &quot;rules&quot;: &quot;- Use bash for file operations like ls, rg, find\n- Be concise in your responses\n&quot;
+                  &quot;- Show file paths clearly when working with files&quot;}
+    if context_files:
+        s[&quot;project_context&quot;] = &quot;Project-specific instructions and guidelines:\n\n&quot; + &quot;\n\n&quot;.join(
+            f&#x27;&lt;project_instructions path=&quot;{p}&quot;&gt;\n{c}\n&lt;/project_instructions&gt;&#x27; for p, c in context_files)
+    if skills:
+        s[&quot;skills&quot;] = SKILLS_HEADER + &quot;\n&lt;available_skills&gt;\n&quot; + &quot;\n&quot;.join(
+            f&quot;  &lt;skill&gt;&lt;name&gt;{n}&lt;/name&gt;&lt;description&gt;{d}&lt;/description&gt;&lt;location&gt;{l}&lt;/location&gt;&lt;/skill&gt;&quot;
+            for n, d, l in skills) + &quot;\n&lt;/available_skills&gt;&quot;
+    s[&quot;cwd&quot;] = cwd
+    return {k: (v if k == &quot;preamble&quot; else f&quot;&lt;{k}&gt;\n{v}\n&lt;/{k}&gt;&quot;) for k, v in s.items()}
+
+def diff(previous, current):
+    patch = {k: v for k, v in current.items() if previous.get(k) != v}
+    patch.update({k: None for k in previous if k not in current})
+    return patch or None
+
+def replay(system_messages):
+    state = {}
+    for m in system_messages:
+        for k, v in m[&quot;sections&quot;].items():
+            if v is None: state.pop(k, None)
+            else: state[k] = v
+    return state
+
+def render_update(patch):
+    return &quot;\n\n&quot;.join(f&#x27;Removed system prompt section &quot;{k}&quot;.&#x27; if v is None
+                       else f&#x27;Updated system prompt section &quot;{k}&quot;:\n\n{v}&#x27; for k, v in patch.items())
+
+if __name__ == &quot;__main__&quot;:
+    tools = [(&quot;read&quot;, &quot;Read file contents&quot;), (&quot;bash&quot;, &quot;Execute bash commands (ls, grep, find, etc.)&quot;),
+             (&quot;edit&quot;, &quot;Make precise file edits with exact text replacement&quot;), (&quot;write&quot;, &quot;Create or overwrite files&quot;)]
+    agents = [(&quot;/repo/AGENTS.md&quot;, &quot;Run pytest before finishing.&quot;)]
+    v1 = build_sections(&quot;/repo&quot;, tools, agents, [])
+    log = [{&quot;role&quot;: &quot;system&quot;, &quot;sections&quot;: v1}]
+    print(&quot;leading system message sections:&quot;, list(v1))
+    print(f&quot;leading prompt: {sum(len(x) for x in v1.values())} chars\n&quot;)
+
+    # mid-session: the user installs a skill; nothing else changes
+    v2 = build_sections(&quot;/repo&quot;, tools, agents, [(&quot;deploy&quot;, &quot;Deploy to staging&quot;, &quot;/skills/deploy/SKILL.md&quot;)])
+    patch = diff(replay(log), v2)
+    log.append({&quot;role&quot;: &quot;system&quot;, &quot;sections&quot;: patch})
+    print(&quot;patch appended as a NEW system message, sections:&quot;, list(patch))
+    print(&quot;rendered in place for providers that accept system messages mid-conversation:&quot;)
+    print(&quot;  &quot; + render_update(patch).split(&quot;\n&quot;)[0])
+
+    # later: the project instructions file is deleted
+    v3 = {k: v for k, v in v2.items() if k != &quot;project_context&quot;}
+    patch2 = diff(replay(log), v3); log.append({&quot;role&quot;: &quot;system&quot;, &quot;sections&quot;: patch2})
+    print(&quot;\nsecond patch:&quot;, patch2)
+    print(&quot;replayed state now has:&quot;, list(replay(log)))
+    print(&quot;leading message unchanged (cache prefix intact):&quot;, log[0][&quot;sections&quot;] == v1)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>leading system message sections: [&#x27;preamble&#x27;, &#x27;tools&#x27;, &#x27;rules&#x27;, &#x27;project_context&#x27;, &#x27;cwd&#x27;]
+leading prompt: 699 chars
+
+patch appended as a NEW system message, sections: [&#x27;skills&#x27;]
+rendered in place for providers that accept system messages mid-conversation:
+  Updated system prompt section &quot;skills&quot;:
+
+second patch: {&#x27;project_context&#x27;: None}
+replayed state now has: [&#x27;preamble&#x27;, &#x27;tools&#x27;, &#x27;rules&#x27;, &#x27;cwd&#x27;, &#x27;skills&#x27;]
+leading message unchanged (cache prefix intact): True</code></pre>
+
+<h2>Copy this</h2>
+<ul>
+<li>Name and tag every prompt section; render nothing volatile in it.</li>
+<li>Load instruction files global first, then root to working directory; one file per directory; accept other harnesses' file names; avoid symlinked duplicates.</li>
+<li>Let users replace or append to the prompt with files, but only from trusted projects.</li>
+<li>List skills as an escaped index that names the tool to load them with.</li>
+<li>Record prompt changes as system-message patches; replay to get the current state; send in place where the provider allows.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/system-prompt.ts">pi-mono: coding-agent/src/core/system-prompt.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/bash.ts">pi-mono: tools/bash.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/resource-loader.ts">pi-mono: coding-agent/src/core/resource-loader.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/skills.ts">pi-mono: coding-agent/src/core/skills.ts</a>, commit 64dec65.</li>
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/ai/src/types.ts">pi-mono: ai/src/types.ts</a> (<code>SystemMessage</code>) and <code>ai/src/utils/text.ts</code>, commit 64dec65.</li>
+</ol>

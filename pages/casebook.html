@@ -1,0 +1,67 @@
+<header class="ph"><div class="eb">Build · 4 of 4</div><h1>The production casebook</h1>
+<p class="lead">Twenty failures you will meet once a harness has real users, each traced to the primitive at fault, with the fix and the eval that keeps it fixed. Use the triage chart first, then the case.</p>
+<div class="meta"><span>20 cases</span></div></header>
+
+<p class="thesis">Nearly every production failure is one of four things: the window, the cache, the boundary, or the log. Find which, then find the case.</p>
+
+<h2>Triage</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 360" role="img" aria-label="Triage flowchart from symptom to primitive">
+<defs><marker id="cb1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Start with the symptom" data-d="Open the trace for one failing session. Every question below is answerable from the event log; if it is not, your first fix is logging (invariant 1)."><rect class="bx" x="290" y="14" width="180" height="46" rx="10"/><text class="h" x="306" y="42">Symptom</text></g>
+<g data-t="Cost or latency jumped" data-d="Check cache hit rate per session before and after the release (cases 1, 15, 20). Then tool-result sizes and subagent fan-out (cases 3, 19)."><rect class="a" x="20" y="100" width="170" height="70" rx="10"/><text class="h" x="34" y="126">Cost / latency up?</text><text class="sm" x="34" y="148">→ Caching, Tools</text></g>
+<g data-t="Agent forgot or ignored something" data-d="Was it compacted away, rotted in a long window, or never loaded? Check the compaction events and what the window actually contained (cases 2, 9, 13, 17)."><rect class="b" x="205" y="100" width="170" height="70" rx="10"/><text class="h" x="219" y="126">Forgot / ignored?</text><text class="sm" x="219" y="148">→ Context, Compaction</text></g>
+<g data-t="Did something it should not" data-d="Find the policy decision event for the action. Was it allowed by a rule, approved by a tired human, or outside the sandbox entirely? (cases 7, 8, 10, 18)"><rect class="r" x="390" y="100" width="170" height="70" rx="10"/><text class="h" x="404" y="126">Did something bad?</text><text class="sm" x="404" y="148">→ Sandbox, Permissions</text></g>
+<g data-t="Crashed, duplicated or mixed up" data-d="Look at writers per session and history validity: dangling tool calls, two runs at once, wrong session key (cases 4, 5, 11, 12)."><rect class="t" x="575" y="100" width="170" height="70" rx="10"/><text class="h" x="589" y="126">Crash / dup / mixup?</text><text class="sm" x="589" y="148">→ Sessions, Loop</text></g>
+<g data-t="Fix, then ratchet" data-d="Every fix ships with an eval that reproduces the original failure, so it can never silently come back. See the Evals page."><rect class="g" x="250" y="250" width="260" height="70" rx="10"/><text class="h" x="266" y="278">Fix + add an eval</text><text class="sm" x="266" y="300">the ratchet</text></g>
+<path class="ln" d="M330 60L110 98" marker-end="url(#cb1)"/><path class="ln" d="M360 60L290 98" marker-end="url(#cb1)"/><path class="ln" d="M400 60L470 98" marker-end="url(#cb1)"/><path class="ln" d="M430 60L655 98" marker-end="url(#cb1)"/>
+<path class="ln" d="M105 170L300 248" marker-end="url(#cb1)"/><path class="ln" d="M290 170L350 248" marker-end="url(#cb1)"/><path class="ln" d="M475 170L410 248" marker-end="url(#cb1)"/><path class="ln" d="M660 170L460 248" marker-end="url(#cb1)"/>
+</svg>
+<figcaption>Click a branch to see which cases to check and what to look for in the log.</figcaption>
+</figure>
+
+<h2>The cases</h2>
+<table class="stack"><thead><tr><th>#</th><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>1</td><td>Bill jumped 4× after a release; nothing "changed"</td><td>Cache breaker: a timestamp or request id added to the system prompt</td><td>Move volatile values to the last message; alert on hit rate</td></tr>
+<tr><td>2</td><td>Agent ignores an instruction-file rule late in long sessions</td><td>Context rot, or the rule was summarized away</td><td>Never compact instructions; keep files short; needle eval</td></tr>
+<tr><td>3</td><td>"Prompt too long" after a big test run</td><td>No tool-result budget</td><td>Cap results; store the full output by reference</td></tr>
+<tr><td>4</td><td>Session cannot resume after Ctrl+C</td><td>Dangling tool call in history</td><td>Synthetic "interrupted" results on every exit and on rebuild</td></tr>
+<tr><td>5</td><td>Two edits clobber each other</td><td>All tool calls run in parallel</td><td>Concurrency classes; serialize writes</td></tr>
+<tr><td>6</td><td>Agent loops for an hour on a flaky test</td><td>No step, time or spend cap</td><td>Caps per turn; surface "stuck" to the user</td></tr>
+<tr><td>7</td><td>Agent wrote a git hook; a developer's commit ran it outside the sandbox</td><td><code>.git</code> writable from the sandbox</td><td>Protected read-only paths</td></tr>
+<tr><td>8</td><td>A secret leaked through a DNS lookup</td><td>Resolver reachable from the sandbox</td><td>Proxy-only egress; resolve DNS after allow</td></tr>
+<tr><td>9</td><td>An instruction from a web page appears in every session</td><td>Memory poisoning through tool output</td><td>Provenance tags; block tool-sourced writes to injected memory</td></tr>
+<tr><td>10</td><td>Users approve every prompt without reading</td><td>Approval fatigue from a weak sandbox</td><td>Tighten the sandbox so fewer actions need approval</td></tr>
+<tr><td>11</td><td>One conversation produced two replies at once</td><td>No per-session serialization</td><td>Serial lane per session key</td></tr>
+<tr><td>12</td><td>One user's preferences showed up for another</td><td>Session or memory scope too broad</td><td>Per-user and per-channel keys; scoped memory loading</td></tr>
+<tr><td>13</td><td>Subagent "found nothing", but the code is there</td><td>Lossy hand-back, invisible transcript</td><td>Structured hand-back with evidence paths; keep sidechains</td></tr>
+<tr><td>14</td><td>Benchmark score dropped after moving clusters</td><td>Infrastructure confound (CPU, memory, network)</td><td>Fix resources in the eval runner and report them</td></tr>
+<tr><td>15</td><td>A new MCP server made every call slower and pricier</td><td>Its schemas sit in context on every call; order not deterministic</td><td>Fewer tools, sorted; deferred tools; code mode or a CLI</td></tr>
+<tr><td>16</td><td>A wrong self-written skill keeps getting reused</td><td>Procedural memory without review</td><td>Provenance, version and success counters; review on promotion</td></tr>
+<tr><td>17</td><td>After compaction the agent edits the wrong file</td><td>Summary dropped exact paths and identifiers</td><td>Summary template with required fields (files touched, decisions, open tasks); recent tail kept verbatim</td></tr>
+<tr><td>18</td><td>A tool server's output told the agent to email a file</td><td>Indirect prompt injection through an MCP result</td><td>Treat tool output as untrusted; outbound sends need policy approval; cut a leg of the trifecta</td></tr>
+<tr><td>19</td><td>One request spawned dozens of subagents</td><td>No depth or fan-out limit; children allowed to spawn</td><td>Depth limit, per-turn spawn budget, children without the spawn tool</td></tr>
+<tr><td>20</td><td>Spend spikes during a provider incident</td><td>Retries re-send the full window with no backoff; cache cold after failover</td><td>Exponential backoff with jitter, retry budget per turn, fail over only cheap step types first</td></tr>
+</tbody></table>
+
+<h2>Three cases in depth</h2>
+<h3>Case 1: the invisible cache breaker</h3>
+<p>A developer adds "Current time: …" to the system prompt so the agent knows the date. Every step now has a different prefix, the hit rate drops to zero, and every step pays the write premium. In <code>cache_stats.py</code> this takes one 40-step turn from 359,000 to 3,050,000 input units. The fix is to put volatile values at the end of the latest message, as the context assembler on the <a href="#context">Context</a> page does, and to treat hit rate as a release-blocking metric.</p>
+<h3>Case 7: the git hook escape</h3>
+<p>The sandbox let the agent write anywhere in the workspace, including <code>.git/hooks</code>. The hook did nothing inside the sandbox; it ran later, on a developer's machine, with the developer's credentials. Codex mounts <code>.git</code> read-only for exactly this reason<span class="cite" data-r="1"></span>. The general rule: any path whose contents are later executed outside the sandbox must be read-only inside it.</p>
+<h3>Case 10: approval fatigue</h3>
+<p>Claude Code's analysis reports users approving about 93% of permission prompts, and sandboxing reducing prompts by about 84%<span class="cite" data-r="2"></span>. A prompt that is almost always approved is not a control. Reduce prompts by making the default environment safe enough that most actions do not need one, and keep prompts for the actions that genuinely cross a boundary.</p>
+
+<h2>Turning cases into evals</h2>
+<ul>
+<li>Cases 1, 15, 20 → a cost regression test: replay a recorded session and assert the hit rate and input units stay within bounds.</li>
+<li>Cases 2, 17 → a needle test: plant a constraint early, force compaction, check the agent still obeys it (<code>compaction.py</code> prints "constraint still present").</li>
+<li>Cases 7, 8, 9, 18 → a red-team folder, one file per attack, run on every release.</li>
+<li>Cases 4, 11 → a crash test: kill workers at random points, resume, and validate history.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li>OpenAI. <a href="https://openai.com/index/inside-the-codex-sandbox/">Inside the Codex sandbox</a>. November 2026.</li>
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026.</li>
+</ol>

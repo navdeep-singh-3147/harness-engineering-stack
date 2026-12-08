@@ -1,0 +1,113 @@
+<header class="ph"><div class="eb">Harnesses · DeepSeek Harness</div><h1>DeepSeek Harness</h1>
+<p class="lead">DeepSeek's open-source harness (<code>dsh</code>), released as a developer preview alongside V4-Pro. Its distinguishing idea is that a harness is an assembly of swappable parts: the model adapter, tools, sessions, sandbox, UI and even the agent loop are plugins on a dependency-injection framework. This deep dive covers the plugin host, presets, the turn lifecycle event by event, compaction as a plugin, the tool pipeline and how it fails closed, and what its post-mortems teach.</p>
+<div class="meta"><span>TypeScript on Cordis</span><span>MIT · preview, Aug 2026</span><span>Runnable: dsh_pipeline.py</span></div></header>
+
+<p class="thesis">No subsystem imports another directly. Each asks the context for a service by key, so swapping a provider changes nothing that depends on it.</p>
+<p>DeepSeek released the harness under MIT on 13 August 2026 and warns of breaking changes between releases, so treat the details here as a snapshot<span class="cite" data-r="1"></span>. The project also coined the step, turn and session vocabulary used throughout these docs (see <a href="#agent-loop">Agent loop</a>).</p>
+
+<h2>Architecture</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 380" role="img" aria-label="DeepSeek Harness architecture">
+<defs><marker id="ds1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Cordis context" data-d="The plugin host. A plugin exports a name and apply(ctx) and declares the services it needs with inject; Cordis waits for them before loading it and deactivates it if they disappear. Listeners, prompt sections and tool schemas a plugin registered are removed automatically on unload; external side effects (a command it ran) are not undone."><rect class="b" x="230" y="20" width="300" height="90" rx="12"/><text class="h" x="246" y="44">Cordis context (DI host)</text><text class="sm" x="246" y="68">plugins: name + apply(ctx) + inject</text><text class="sm" x="246" y="88">auto-cleanup on unload</text></g>
+<g data-t="Profiles" data-d="Decide what boots: web (browser UI), headless (one-shot runner), sdk, sdk-minimal, acp."><rect class="bx" x="20" y="150" width="170" height="100" rx="12"/><text class="h" x="36" y="174">Profiles</text><text class="sm" x="36" y="198">web · headless · sdk</text><text class="sm" x="36" y="216">sdk-minimal · acp</text></g>
+<g data-t="Presets and patches" data-d="Decide what a session may use. Standard: editing, shell, search, skills, planning, goals, subagents, workflows. PTC: the model writes programs against a generated SDK and calls tools through run_code, under the same policy. Minimal: a persistent shell and a string-replace editor. Creator: tools to build and test plugins. A patch file changes a preset without touching source."><rect class="t" x="210" y="150" width="170" height="100" rx="12"/><text class="h" x="226" y="174">Presets</text><text class="sm" x="226" y="198">Standard · PTC</text><text class="sm" x="226" y="216">Minimal · Creator</text><text class="sm" x="226" y="234">+ patch files</text></g>
+<g data-t="Loop and events" data-d="Plugins can rewrite model input, reject a step, replace the model adapter, intercept tool execution, stop a turn, inject context or add persistent session state, all through events."><rect class="a" x="400" y="150" width="170" height="100" rx="12"/><text class="h" x="416" y="174">Loop + events</text><text class="sm" x="416" y="198">step / turn / session</text><text class="sm" x="416" y="216">every phase hookable</text></g>
+<g data-t="Capability seams" data-d="Filesystem, shell, terminal, sandbox, subagent, LLM provider and persistent jobs are each a service definition with a provider and consumers. Replace a local sandbox with a remote one and nothing else changes."><rect class="r" x="590" y="150" width="150" height="100" rx="12"/><text class="h" x="606" y="174">Seams</text><text class="sm" x="606" y="198">fs · shell · sandbox</text><text class="sm" x="606" y="216">subagent · llm · jobs</text></g>
+<g data-t="Session log" data-d="Append-only typed events in three domains: session, agent, capability. Conversation history is built from it; resume, fork, search, replay and the trajectory UI all read it."><rect class="bx" x="230" y="290" width="300" height="70" rx="12"/><text class="h" x="246" y="314">Session log</text><text class="sm" x="246" y="336">typed events: session · agent · capability</text></g>
+<path class="ln" d="M330 110L120 148" marker-end="url(#ds1)"/><path class="ln" d="M350 110L300 148" marker-end="url(#ds1)"/><path class="ln" d="M420 110L480 148" marker-end="url(#ds1)"/><path class="ln" d="M460 110L660 148" marker-end="url(#ds1)"/><path class="ln" d="M485 250L420 288" marker-end="url(#ds1)"/>
+</svg>
+<figcaption>Click a box. Everything below the blue host is a plugin.</figcaption>
+</figure>
+
+<h2>The design, piece by piece</h2>
+<h3>Safety as two services</h3>
+<p>Approval and sandboxing are separate services; presets such as <code>workspace-write</code> (sandboxed writes, ask for approval) and <code>danger-full-access</code> (no sandbox, never ask) bundle them<span class="cite" data-r="1"></span>. Local sandboxing uses Linux Landlock through a Node addon DeepSeek wrote, macOS Seatbelt, or a Windows restricted-token runner<span class="cite" data-r="4"></span>.</p>
+<h3>Model adapter</h3>
+<p>The DeepSeek route defaults to <code>deepseek-v4-flash</code> and <code>deepseek-v4-pro</code>, each advertising a one-million-token window, with streaming, tool-call translation, thinking control, cache-read accounting and retry metadata. Nothing ties the harness to DeepSeek models, and subagents can delegate to Claude Code or Codex<span class="cite" data-r="1"></span><span class="cite" data-r="2"></span>.</p>
+<h3>Interfaces</h3>
+<p>A web UI, a headless CLI and a Python SDK in which reusing a <code>session_id</code> keeps both conversation state and the session's shell process<span class="cite" data-r="1"></span>.</p>
+
+<h2>What happens when you run a task headless</h2>
+<ol class="walk">
+<li>The <code>headless</code> profile boots; Cordis loads plugins in dependency order as their services appear.</li>
+<li>The preset (say Standard, patched to remove web search) decides which tools are registered.</li>
+<li>Each step emits events: plugins may rewrite the model input, the adapter streams, tool calls pass the approval service, then execute through the shell and sandbox seams.</li>
+<li>Every event lands in the session log; history for the next step is rebuilt from it.</li>
+<li>The turn ends when the model stops calling tools or a plugin stops the turn; the log supports resume, fork and replay.</li>
+</ol>
+
+<h2>A benchmark caveat</h2>
+<p>DeepSeek evaluated V4-Pro on public coding-agent benchmarks using this harness, so some headline scores measure the model inside this particular execution environment<span class="cite" data-r="3"></span>. The <a href="#evals">Evals</a> page explains why the harness must be disclosed with any score.</p>
+
+<h2>Steal this</h2>
+<ul><li>A typed event taxonomy across session, agent and capability domains.</li><li>Capability seams with swappable providers.</li><li>Layered config patches with a command that dumps the effective config.</li><li>Derive the request from the log, so the log cannot disagree with what was sent.</li><li>Fail closed: no approval service means deny; guards can only deny.</li><li>Retry compaction only if it changed what will be sent.</li><li>Keep post-mortems in the repository.</li></ul>
+<h2>Reading the source</h2>
+<p>This section comes from the <code>deepseek-ai/deepseek-harness</code> repository at commit da0d9842 (5 December 2026)<span class="cite" data-r="5"></span>. Unusually, the repository documents its own internals in <code>docs/</code>: generated sequence diagrams of the turn lifecycle, the tool pipeline, a catalog of capability seams, persistence schemas, and numbered post-mortems. Read those before the code.</p>
+
+<h3>One turn, step by step</h3>
+<p><code>docs/agent-lifecycle.md</code> traces a turn as a sequence of events, with a strict split: durable replay facts go to <code>session/event</code>, and live control and status go to <code>agent/*</code><span class="cite" data-r="5"></span>. Condensed:</p>
+<ol class="walk">
+<li><b>Inbox.</b> A user message enters the agent's inbox; the driver wakes, logs <code>turn/start</code>, and <i>claims</i> pending input for the step.</li>
+<li><b>Assemble.</b> The tool set for the step is captured, and the system prompt is built by a <code>system-prompt/assemble</code> waterfall over plugins.</li>
+<li><b>Pre-step.</b> An <code>agent/pre-step</code> waterfall runs, and its decision is <b>authoritative</b>: listeners may reject the step or enter it with (possibly changed) messages. This is where compaction under pressure and steering both plug in.</li>
+<li><b>Admit and freeze.</b> After <code>step/start</code> and a request waterfall, the provider call is prepared; then, synchronously, the system message, each user message and any request context are written to the session log, and the request is <b>derived and frozen from the log</b>. Cancellation before this point commits neither the system message nor the user messages.</li>
+<li><b>Stream.</b> The call streams through an <code>llm/stream</code> waterfall; chunks go to the UI live.</li>
+<li><b>Record the attempt.</b> A successful call becomes an <code>assistant/message</code> event that embeds the timed stream, including empty and token-limit finishes. A failed or cancelled attempt becomes <code>assistant/attempt</code>, and an <code>agent/request-error</code> waterfall may return a retry, which happens inside the same step without repeating pre-step or user admission.</li>
+<li><b>Tools.</b> Pending calls are classified by execution mode and run through barriers and a bounded rolling pool: <code>pre</code> hooks in order, execution concurrently, <code>post</code> hooks and <code>tool/result</code> events in model order.</li>
+<li><b>Stop or continue.</b> <code>step/end</code>; on a natural stop with an empty inbox, an <code>agent/turn-stopping</code> checkpoint runs; if new input is pending, it is claimed and the next step begins; finally <code>turn/end</code>.</li>
+</ol>
+<p>Step 4 is the purest expression of "model-visible means logged" in any harness here: the request is not built and then logged; it is <i>derived from</i> the log, so the log cannot disagree with what was sent.</p>
+
+<h3>Compaction as a plugin</h3>
+<p>The basic compaction plugin uses exactly two hooks: <code>agent/pre-step</code> to react to context pressure before a request is derived, and <code>agent/request-error</code> only for a genuine context-overflow error. Either way, optional tool-result pruning runs before summarization, recovery happens inside the open step, and it retries only if pruning or summarization actually changed what will be sent; otherwise the original error stands<span class="cite" data-r="5"></span>. That last condition prevents a loop of retries that compact nothing.</p>
+
+<h3>The tool pipeline, and failing closed</h3>
+<p><code>docs/tool-execution-pipeline.md</code> describes the path every tool call takes<span class="cite" data-r="5"></span>:</p>
+<figure class="ix">
+<svg viewBox="0 0 760 250" role="img" aria-label="DeepSeek Harness tool pipeline">
+<defs><marker id="dsp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="tool/call logged first" data-d="The call is written to the session log before anything executes."><rect class="bx" x="10" y="30" width="105" height="70" rx="10"/><text class="h" x="22" y="58">tool/call</text><text class="sm" x="22" y="78">logged first</text></g>
+<g data-t="pre-execute waterfall" data-d="Hooks, permission policy and sandbox selection. May allow, deny, or ask. A throw becomes an error result."><rect class="b" x="135" y="30" width="120" height="70" rx="10"/><text class="h" x="147" y="58">pre-execute</text><text class="sm" x="147" y="78">allow/deny/ask</text></g>
+<g data-t="Approval: absent means deny" data-d="An ask goes to ctx.approval as a one-shot prompt. If no approval service exists, or it cannot answer, the result is deny. Rejected or cancelled is deny."><rect class="r" x="135" y="150" width="120" height="70" rx="10"/><text class="h" x="147" y="178">approval</text><text class="sm" x="147" y="198">absent → deny</text></g>
+<g data-t="Monotonic guards" data-d="Registered guards may only deny or abstain, never allow, and run after approval so owner policy cannot be reordered or overridden by hooks."><rect class="a" x="275" y="30" width="120" height="70" rx="10"/><text class="h" x="287" y="58">guards</text><text class="sm" x="287" y="78">deny or abstain</text></g>
+<g data-t="execute waterfall + body" data-d="Around-dispatch concerns such as timeouts, retries and metrics wrap the tool body. Filesystem mutations pass write/edit intent events (read-before-edit checks live here)."><rect class="t" x="415" y="30" width="120" height="70" rx="10"/><text class="h" x="427" y="58">execute</text><text class="sm" x="427" y="78">timeout, body</text></g>
+<g data-t="post-execute, finalize" data-d="Post hooks may accept, block, replace the result, or add context. Then a content-only finalize step, then a frozen tools/result notification."><rect class="t" x="555" y="30" width="95" height="70" rx="10"/><text class="h" x="565" y="58">post</text><text class="sm" x="565" y="78">rewrite, finalize</text></g>
+<g data-t="tool/result logged" data-d="One model-facing outcome per call. Any throw anywhere was normalized into an error result, so every call has exactly one result."><rect class="bx" x="665" y="30" width="85" height="70" rx="10"/><text class="h" x="675" y="58">tool/result</text></g>
+<path class="ln" d="M115 65H133" marker-end="url(#dsp)"/><path class="ln" d="M255 65H273" marker-end="url(#dsp)"/><path class="ln" d="M395 65H413" marker-end="url(#dsp)"/><path class="ln" d="M535 65H553" marker-end="url(#dsp)"/><path class="ln" d="M650 65H663" marker-end="url(#dsp)"/><path class="ln" d="M195 100V148" marker-end="url(#dsp)"/><path class="ln" d="M255 185C300 185 320 140 330 102" marker-end="url(#dsp)"/>
+</svg>
+<figcaption>Click each stage. The red box answers the question at the end of this page.</figcaption>
+</figure>
+<p>Three properties stand out. The call is logged <b>before</b> execution. An approval request with no approval service, or one that cannot be answered, is a <b>deny</b>. And registered guards are <b>monotonic</b>: they can only deny or abstain, so no hook, however it is ordered, can turn a guard's deny into an allow<span class="cite" data-r="5"></span>. Code-mode (PTC) sub-calls go through the same pipeline, carrying their parent's token, and a denial is returned to the script as a binding rejection<span class="cite" data-r="5"></span>.</p>
+<p><code>dsh_pipeline.py</code> models the pipeline in Python and runs the same five calls with and without an approval service:</p>
+{{code:dsh_pipeline.py}}
+<pre data-lang="text" data-file="output"><code>-- no approval service
+   {&#x27;cmd&#x27;: &#x27;pytest -q&#x27;}                   -&gt; ran pytest -q
+   {&#x27;cmd&#x27;: &#x27;printenv&#x27;}                    -&gt; ran printenv token=[REDACTED]
+   {&#x27;cmd&#x27;: &#x27;rm -rf /&#x27;}                    -&gt; denied: rm is not allowed
+   {&#x27;cmd&#x27;: &#x27;git push origin main&#x27;}        -&gt; denied: approval unavailable
+   {&#x27;path&#x27;: &#x27;.git/hooks/pre-commit&#x27;}      -&gt; error: guard protect_identity_files denied
+-- human approves once
+   {&#x27;cmd&#x27;: &#x27;pytest -q&#x27;}                   -&gt; ran pytest -q
+   {&#x27;cmd&#x27;: &#x27;printenv&#x27;}                    -&gt; ran printenv token=[REDACTED]
+   {&#x27;cmd&#x27;: &#x27;rm -rf /&#x27;}                    -&gt; denied: rm is not allowed
+   {&#x27;cmd&#x27;: &#x27;git push origin main&#x27;}        -&gt; ran git push origin main
+   {&#x27;path&#x27;: &#x27;.git/hooks/pre-commit&#x27;}      -&gt; error: guard protect_identity_files denied
+
+log is append-only and pairs every call with one result: 10 events</code></pre>
+<p>With no approval service, the push is denied rather than run. With a human who approves once, it runs, but the guard on <code>.git/hooks</code> still wins, because guards come after approval and can only deny. And a post-execute hook redacts a secret from the output in both cases before it reaches the model.</p>
+
+<h3>Post-mortems as documentation</h3>
+<p>The repository keeps numbered post-mortems. Number 0004 is a good example of what a harness actually breaks on. On kernels with an older Landlock version, the sandbox launcher prints a harmless "partial enforcement" notice before running each command. The harness treated any non-zero exit with that launcher prefix as a sandbox failure, so ordinary outcomes, such as <code>ripgrep</code> exiting 1 for "no matches", were reported as "sandbox unavailable", and a search tool then hid that behind a generic error<span class="cite" data-r="5"></span>. The fix required exact, status-gated evidence before blaming the launcher, and moved file search off sandboxed bash onto a packaged ripgrep. The lesson generalizes: a sandbox wrapper has to keep the child's exit status distinct from its own, or every "no results" becomes an infrastructure alarm.</p>
+
+<h2>Question it, answered</h2>
+<p>When everything is a plugin, what guarantees the safety plugins are loaded? The pipeline documentation gives the answer: an ask with no approval service is denied, and guards can only deny<span class="cite" data-r="5"></span>. Removing the approval plugin therefore makes the harness stricter, not looser. That is the property to demand of any composable harness, and to test: build a profile without the approval service and confirm that side-effecting calls are refused.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li>DeepSeek. <a href="https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/HEAD/README.md">DeepSeek Harness README</a>. 2026.</li>
+<li><a href="https://habr.com/en/articles/1070958/">DeepSeek Harness architecture</a>. Habr, 2026.</li>
+<li><a href="https://www.datacamp.com/blog/what-is-deepseek-harness">What is DeepSeek Harness</a>. DataCamp, 2026.</li>
+<li><a href="https://thenewstack.io/deepseek-harness-open-source-plugins/">DeepSeek open-sources an agent harness</a>. The New Stack, 2026 (detail taken from a search excerpt; the page did not load).</li>
+<li><a href="https://github.com/deepseek-ai/deepseek-harness">deepseek-ai/deepseek-harness source and docs</a>, commit da0d9842 (5 December 2026): <code>docs/agent-lifecycle.md</code>, <code>docs/tool-execution-pipeline.md</code>, <code>docs/postmortem/0004-landlock-partial-notice-misclassified-child-failures.md</code>.</li>
+</ol>

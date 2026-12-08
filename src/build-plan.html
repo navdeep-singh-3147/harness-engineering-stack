@@ -1,0 +1,69 @@
+<header class="ph"><div class="eb">Build · 2 of 4</div><h1>Build it, week by week</h1>
+<p class="lead">Eight weeks from an empty repository to a harness you could run for a team. Each week ends with a measurable gate, and every week maps to a runnable file in these docs that you can start from.</p>
+<div class="meta"><span>8 weeks · 2 gates</span></div></header>
+
+<p class="thesis">Do not add features before the week-2 gate. Until your core matches a minimal baseline on the same model, every later feature is built on noise.</p>
+
+<h2>The plan</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 330" role="img" aria-label="Eight-week build plan with a baseline gate after week 2 and a production gate after week 8">
+<text class="sm" x="150" y="22">W1</text><text class="sm" x="225" y="22">W2</text><text class="sm" x="300" y="22">W3</text><text class="sm" x="375" y="22">W4</text><text class="sm" x="450" y="22">W5</text><text class="sm" x="525" y="22">W6</text><text class="sm" x="600" y="22">W7</text><text class="sm" x="675" y="22">W8</text>
+<g data-t="Weeks 1–2 · Core" data-d="Model adapter over two APIs; the loop with caps and abort; read, write, edit, bash; JSONL event log; resume. Start from mini_agent.py. Gate: match Pi or mini-SWE-agent within noise on ~30 tasks, 3 trials, same model."><text class="h" x="20" y="52">Core</text><rect class="b" x="135" y="38" width="145" height="22" rx="11"/></g>
+<g data-t="Week 3 · Context" data-d="Tiered prompt with a cache breakpoint; cache instrumentation; tool-result budgets; clearing; summarization behind a threshold. Start from context_assembler.py, cache_stats.py and compaction.py. Gate: cache hit rate above 80% on long sessions; needle-after-compaction passes."><text class="h" x="20" y="86">Context</text><rect class="b" x="285" y="72" width="70" height="22" rx="11"/></g>
+<g data-t="Week 4 · Safety" data-d="bubblewrap + seccomp (or Docker to start); egress proxy; protected paths; a policy engine as a separate module. Start from sandbox.py and policy.py. Gate: red-team suite all blocked or prompted."><text class="h" x="20" y="120">Safety</text><rect class="r" x="360" y="106" width="70" height="22" rx="11"/></g>
+<g data-t="Week 5 · Extensions" data-d="Hook events around turns and tools; skills with frontmatter; an MCP client with sorted tools and sandbox wrapping; code mode. Start from code_mode.py. Gate: a hook can block a command; a skill loads only when relevant."><text class="h" x="20" y="154">Extensions</text><rect class="t" x="435" y="140" width="70" height="22" rx="11"/></g>
+<g data-t="Week 6 · Memory" data-d="Files as truth; a hybrid index; the pre-compaction flush; provenance tags on every memory write. Start from memory_search.py. Gate: multi-session recall up, false recall flat."><text class="h" x="20" y="188">Memory</text><rect class="t" x="510" y="174" width="70" height="22" rx="11"/></g>
+<g data-t="Week 7 · Orchestration" data-d="Subagent tool one level deep with sidechain transcripts and a structured hand-back; a gateway with session keys, lanes and cron. Start from subagent.py and session_demo.py. Gate: orchestrator-workers beats a single agent at equal budget on a search-heavy task."><text class="h" x="20" y="222">Orchestration</text><rect class="a" x="585" y="208" width="70" height="22" rx="11"/></g>
+<g data-t="Week 8 · Production" data-d="OTel traces into Langfuse; the eval runner in CI; cost dashboards; Postgres plus blob storage; a remote sandbox pool. Start from planes.py and eval_stats.py. Gate: crash-resume passes 100 of 100; dashboards show cost per successful task."><text class="h" x="20" y="256">Production</text><rect class="a" x="660" y="242" width="80" height="22" rx="11"/></g>
+<path class="lnB dash" d="M282 30V290"/><polygon points="282,292 290,300 282,308 274,300" fill="var(--bA)"/><text class="sm" x="160" y="322">gate: beat or match a minimal baseline</text>
+<path class="lnC dash" d="M742 30V290"/><polygon points="742,292 750,300 742,308 734,300" fill="var(--cA)"/><text class="sm" x="560" y="322">gate: red-team + eval suite green</text>
+</svg>
+<figcaption>Click a row for what to build, which file to start from, and the gate.</figcaption>
+</figure>
+
+<h2>Week by week</h2>
+<table class="stack"><thead><tr><th>Week</th><th>Build</th><th>Start from</th><th>Done when</th></tr></thead><tbody>
+<tr><td>1–2 Core</td><td>Model adapter over Anthropic Messages and OpenAI Responses; loop with caps and abort; read, write, edit, bash; JSONL event log; resume</td><td><code>mini_agent.py</code></td><td>Matches a minimal baseline within noise on 30 tasks × 3 trials, same model</td></tr>
+<tr><td>3 Context</td><td>Tiered prompt; cache instrumentation; result budgets; clearing; summarization</td><td><code>context_assembler.py</code>, <code>cache_stats.py</code>, <code>compaction.py</code></td><td>Cache hit rate &gt; 80% on long sessions; needle survives compaction</td></tr>
+<tr><td>4 Safety</td><td>OS sandbox (or Docker first); egress proxy; protected paths; policy module</td><td><code>sandbox.py</code>, <code>policy.py</code></td><td>Red-team suite: everything blocked or prompted</td></tr>
+<tr><td>5 Extensions</td><td>Hooks; skills; MCP client with sorted tools; code mode</td><td><code>code_mode.py</code></td><td>A hook can block a command; skills load only when relevant</td></tr>
+<tr><td>6 Memory</td><td>Files as truth; hybrid index; flush; provenance</td><td><code>memory_search.py</code></td><td>Recall up, false recall flat across sessions</td></tr>
+<tr><td>7 Orchestration</td><td>Subagents with sidechains; gateway, keys, lanes, cron</td><td><code>subagent.py</code>, <code>session_demo.py</code></td><td>Orchestrator–workers beats single agent at equal budget</td></tr>
+<tr><td>8 Production</td><td>Tracing, CI evals, cost dashboards, Postgres + blobs, remote sandbox pool</td><td><code>planes.py</code>, <code>eval_stats.py</code></td><td>Crash-resume 100/100; cost per successful task visible</td></tr>
+</tbody></table>
+
+<h2>Why the baseline gate comes first</h2>
+<p>Studies that hold the model fixed and change only the harness find large swings in success rate and cost<span class="cite" data-r="1"></span><span class="cite" data-r="2"></span>. If your core is worse than a minimal baseline, a later feature that "adds five points" may only be recovering what your core lost. Pi or mini-SWE-agent on the same model is the control arm; the statistics for deciding whether you have matched it are on the <a href="#evals">Evals</a> page.</p>
+
+<h2>Repository layout</h2>
+<pre data-lang="text" data-file="layout"><code>harness/
+  adapters/   anthropic.py  openai_responses.py   # stream(ctx, tools) -> events
+  loop.py                                         # run_turn, caps, recovery
+  context/    assemble.py  budget.py  compact.py
+  tools/      registry.py  fs.py  bash.py  subagent.py  code_mode.py
+  policy/     engine.py  rules.yaml  classifier.py
+  sandbox/    linux_bwrap.py  macos_seatbelt.py  docker.py  proxy.py
+  memory/     files.py  index.py  flush.py
+  sessions/   log.py  blobs.py  rebuild.py
+  gateway/    keys.py  lanes.py  cron.py  channels/
+  hooks.py                                        # turn_start, pre_tool, post_tool, pre_compact, stop
+  telemetry.py                                    # OTel spans
+evals/
+  unit/       compaction_needle.py  memory_recall.py  redteam/  crash_resume.py
+  tasks/      terminal_bench_subset/  your_repo_tasks/
+  runner.py</code></pre>
+
+<h2>What "done" looks like at week 8</h2>
+<ul>
+<li>A dashboard per release: success rate with a confidence interval, cost per successful task, p50/p95 turn latency, cache hit rate.</li>
+<li>A red-team folder that grows every time someone finds a hole.</li>
+<li>A crash test that kills workers mid-turn and checks every session resumes with a valid history.</li>
+<li>A written list of every feature with the eval that justified it, the habit Pi's author recommends<span class="cite" data-r="3"></span>.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://arena.ai/blog/coding-agents-harness-tax/">Coding agents and the harness tax</a>. Arena, 2026.</li>
+<li><a href="https://keyholesoftware.com/ai-harness-benchmarks-task-success-cost-speed-and-reliability-by-agent-harness/">AI harness benchmarks by agent harness</a>. Keyhole Software, 2026.</li>
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. 2025.</li>
+</ol>

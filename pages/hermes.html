@@ -1,0 +1,173 @@
+<header class="ph"><div class="eb">Harnesses · Hermes Agent</div><h1>Hermes Agent</h1>
+<p class="lead">Nous Research's open-source agent, built around a learning loop: it writes and refines its own skills, keeps searchable memory across sessions, and exports its trajectories as training data for the next model. A personal agent and a research instrument at once. This deep dive covers the architecture file by file, prompt assembly, compression with lineage, skills from experience, execution backends, cron, the design principles, and the open problem of self-written instructions.</p>
+<div class="meta"><span>Python</span><span>MIT · released Feb 2026</span><span>Runnable: hermes_patterns.py</span></div></header>
+
+<p class="thesis">An agent should get better the more it is used, through memory and skills it writes itself, and its traces should become training data.</p>
+<p>Nous trains models (the Hermes family), which explains the design: Hermes Agent runs on any provider (Nous Portal, OpenRouter, OpenAI, Anthropic or a local model), and its sessions feed reinforcement learning through Nous's Atropos framework<span class="cite" data-r="1"></span><span class="cite" data-r="3"></span>.</p>
+
+<h2>Architecture</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 380" role="img" aria-label="Hermes Agent architecture">
+<defs><marker id="he1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Gateway" data-d="One long-running process serving 25+ messaging platforms, with session routing, allowlists, DM pairing, slash commands, and a cron ticker. Each cron run is a fresh agent with the skills attached to that job."><rect class="b" x="20" y="20" width="200" height="120" rx="12"/><text class="h" x="36" y="44">Gateway</text><text class="sm" x="36" y="68">25+ platforms, CLI</text><text class="sm" x="36" y="88">allowlists, DM pairing</text><text class="sm" x="36" y="108">cron: fresh agent per run</text></g>
+<g data-t="AIAgent loop" data-d="run_agent.py is a facade over AIAgent; the loop speaks three API dialects (OpenAI-compatible chat, Responses-style, Anthropic Messages). The prompt is assembled in three tiers in fixed order: stable (identity, tool guidance, skills index), context files, volatile (memory, profile, time), with cache breakpoints."><rect class="t" x="260" y="20" width="240" height="120" rx="12"/><text class="h" x="276" y="44">AIAgent loop</text><text class="sm" x="276" y="68">3 API dialects</text><text class="sm" x="276" y="88">prompt: stable → context</text><text class="sm" x="276" y="104">files → volatile tier</text><text class="sm" x="276" y="124">cache breakpoints</text></g>
+<g data-t="Execution backends" data-d="The runtime is separated from where commands run: six terminal backends (local, Docker, SSH, serverless sandboxes such as Modal, and others) implement one interface, so the same agent moves from laptop to cloud without changing tools."><rect class="a" x="540" y="20" width="200" height="120" rx="12"/><text class="h" x="556" y="44">Terminal backends</text><text class="sm" x="556" y="68">6 behind one interface</text><text class="sm" x="556" y="88">local · Docker · SSH ·</text><text class="sm" x="556" y="104">Daytona · Modal · Vercel</text></g>
+<g data-t="Learning loop" data-d="After a hard task the agent can write a SKILL.md and later refine it (agentskills.io format, portable to other harnesses). Periodic nudges ask it to persist durable facts to curated memory and a user profile."><rect class="r" x="140" y="190" width="240" height="160" rx="12"/><text class="h" x="156" y="214">Learning loop</text><text class="sm" x="156" y="240">writes / refines SKILL.md</text><text class="sm" x="156" y="260">nudges to save memory</text><text class="sm" x="156" y="280">user model (optional Honcho)</text><text class="sm" x="156" y="310">→ better next session</text></g>
+<g data-t="Sessions and trajectories" data-d="Sessions live in SQLite with FTS5 full-text search; hits are summarized by an LLM when recalled. Compression keeps head and tail and records parent/child lineage so originals are recoverable. Sessions export as ShareGPT-style trajectories; batch generation and Atropos RL close the loop to training."><rect class="bx" x="420" y="190" width="240" height="160" rx="12"/><text class="h" x="436" y="214">Sessions → training</text><text class="sm" x="436" y="240">SQLite + FTS5 search</text><text class="sm" x="436" y="260">compression with lineage</text><text class="sm" x="436" y="280">trajectory export</text><text class="sm" x="436" y="300">batch gen + Atropos RL</text></g>
+<path class="ln" d="M220 80H258" marker-end="url(#he1)"/><path class="ln" d="M500 80H538" marker-end="url(#he1)"/><path class="ln" d="M340 140L280 188" marker-end="url(#he1)"/><path class="ln" d="M420 140L500 188" marker-end="url(#he1)"/><path class="ln dash" d="M380 270H418"/>
+</svg>
+<figcaption>Click a box. The top row is a normal agent; the bottom row is what makes Hermes distinctive.</figcaption>
+</figure>
+
+<h2>The design, piece by piece</h2>
+<h3>Prompt assembly that respects the cache</h3>
+<p>The prompt is built in three tiers in a fixed order, stable first and volatile last, with Anthropic cache breakpoints after the stable part. A stated design goal is that the prompt does not change mid-conversation except on explicit actions such as switching models<span class="cite" data-r="2"></span>. That is the same rule as Codex's, reached independently; see <a href="#caching">Caching</a>.</p>
+<h3>Compression with lineage</h3>
+<p>When context passes a threshold, middle turns are summarized while the head and recent tail stay. The session database records parent and child lineage, so the uncompressed original remains recoverable<span class="cite" data-r="2"></span>. This is the "store everything, project at read time" idea from <a href="#compaction">Compaction</a> applied at the session level.</p>
+<h3>Skills from experience</h3>
+<p>After solving a hard problem, the agent can write a SKILL.md and refine it later. Because skills follow the open SKILL.md format, a skill Hermes writes can be read by other harnesses<span class="cite" data-r="1"></span>.</p>
+<h3>Programmatic tool calling</h3>
+<p><code>execute_code</code> runs a Python script that calls Hermes tools over RPC, so a multi-step pipeline becomes one inference call whose intermediate data never enters context<span class="cite" data-r="1"></span>. It is the same idea as <code>code_mode.py</code> on the <a href="#tools">Tools</a> page.</p>
+
+<h3>The code, file by file</h3>
+<p>The architecture guide gives a clear map of the source<span class="cite" data-r="2"></span>, which makes Hermes one of the easiest harnesses to read:</p>
+<table class="stack"><thead><tr><th>File</th><th>Role</th></tr></thead><tbody>
+<tr><td><code>run_agent.py</code></td><td>The <code>AIAgent</code> facade</td></tr>
+<tr><td><code>agent/conversation_loop.py</code>, <code>agent/turn_*.py</code></td><td>The loop: build prompt, resolve provider, call, dispatch tools, repeat</td></tr>
+<tr><td><code>agent/prompt_builder.py</code>, <code>agent/prompt_caching.py</code></td><td>Tiered prompt and cache breakpoints</td></tr>
+<tr><td><code>agent/context_compressor.py</code></td><td>Default compression engine (middle-turn summaries)</td></tr>
+<tr><td><code>agent/memory_manager.py</code>, <code>agent/memory_provider.py</code></td><td>Memory, with pluggable providers</td></tr>
+<tr><td><code>agent/anthropic_adapter.py</code></td><td>One of the three API dialects</td></tr>
+<tr><td><code>tools/registry.py</code></td><td>Central registry; each tool file registers itself on import</td></tr>
+</tbody></table>
+<p>The loop speaks three API modes, <code>chat_completions</code>, <code>codex_responses</code> and Anthropic Messages, so the same agent runs on almost any provider<span class="cite" data-r="2"></span>. There are more than 70 registered tools in about 28 toolsets, gated by availability checks so a tool whose dependency is missing never reaches the model<span class="cite" data-r="2"></span>.</p>
+<h3>Execution backends</h3>
+<p>Six built-in terminal backends implement one interface: local, Docker, SSH, Daytona, Modal and Vercel Sandbox, with more available as plugins<span class="cite" data-r="2"></span>. This is the capability-seam idea from the <a href="#deepseek">DeepSeek Harness</a> page applied to one subsystem: the agent's tools call "run this command" and the backend decides where. Moving from a laptop to a disposable cloud sandbox is a configuration change, which is exactly what you want when an agent starts running unattended.</p>
+<h3>Cron as agents, not scripts</h3>
+<p>Scheduled jobs in Hermes are agent tasks rather than shell commands. Each job is stored as JSON, can attach skills and scripts, delivers its result to any connected platform, and runs as a fresh agent with no history<span class="cite" data-r="2"></span>. The fresh start is deliberate: a daily report should not inherit yesterday's conversation, and the job's skills, not its history, carry what it needs to know.</p>
+<h3>Design principles</h3>
+<p>The guide names its principles: prompt stability, observable execution, interruptibility, a platform-agnostic core (one <code>AIAgent</code> class behind every interface), loose coupling through registries and availability checks, and agent isolation through separate profiles, each with its own home directory<span class="cite" data-r="2"></span>. Compare them with Claude Code's values on its page: the overlap (stability, observability, isolation) is the shared core of harness engineering; the differences (Hermes's emphasis on a platform-agnostic core) come from being a multi-channel assistant rather than a coding tool.</p>
+
+<h2>What happens when you message it on Telegram</h2>
+<ol class="walk">
+<li>The gateway's Telegram adapter receives the message, checks the allowlist or DM pairing, and routes it to that chat's session.</li>
+<li><code>AIAgent.run_conversation()</code> assembles the tiered prompt; memory sits in the volatile tier, the skills index in the stable tier.</li>
+<li>The model works through tools; terminal commands run on the configured backend.</li>
+<li>If the conversation is long, middle turns compress. If the agent solved something new it may write or update a skill; periodically it is nudged to save durable facts.</li>
+<li>The reply returns through the adapter; the session is in SQLite, searchable next time and exportable as a trajectory.</li>
+</ol>
+
+<h2>Reading the source</h2>
+<p>This section comes from the <code>NousResearch/hermes-agent</code> repository at commit 45939bb5 (8 December 2026)<span class="cite" data-r="4"></span>. The first thing you notice is scale: the <code>agent/</code> package holds several hundred modules, and context compression alone is split across about two dozen files. What follows are the mechanisms that matter for harness design, with the reasoning the code's own comments give.</p>
+
+<h3>The iteration budget</h3>
+<p>Each agent, parent or subagent, has its own thread-safe iteration budget. By default both the parent's cap and each subagent's cap are unlimited, so total iterations across a delegation tree can exceed the parent's cap. Iterations spent inside <code>execute_code</code> (programmatic tool calling) are refunded, so a script that calls ten tools costs one iteration, not ten<span class="cite" data-r="4"></span>. The refund is a nice detail: it makes the cheaper path (code mode) also the one that preserves budget.</p>
+
+<h3>Compression: the numbers and the reasons</h3>
+<p>The compressor's defaults are a threshold of 50% of the context window, the first 3 and last 20 messages protected verbatim, and a summary aimed at 20% of the span it replaces<span class="cite" data-r="4"></span>. Two refinements show production experience:</p>
+<ul>
+<li><b>A floor for smaller windows.</b> Below a 512,000-token window the threshold is raised to 75%, because at 50% the parts that cannot be compressed (system prompt, protected head and tail) eat the reclaimed space and compaction re-fires every one or two turns<span class="cite" data-r="4"></span>.</li>
+<li><b>Pressure handling inside the tail.</b> Under pressure, large tool outputs are demoted even inside the protected tail, keeping only the last three messages verbatim; only the newest three image-bearing results keep their images; and a hard floor of eight verbatim recent messages applies when the budget is exhausted<span class="cite" data-r="4"></span>.</li>
+</ul>
+<p>The script below reproduces the planning arithmetic: the same 208,000-token conversation is compressed to about a third of a 200,000-token window, and left alone in a million-token window.</p>
+<pre data-lang="python" data-file="hermes_patterns.py"><code>&quot;&quot;&quot;Two Hermes Agent mechanisms, modelled in Python from its source.
+
+1. Compression planning (agent/context_compressor.py): compress when the
+   prompt passes threshold_percent of the window (default 0.50, floored to
+   0.75 for windows under 512k so compaction does not re-fire every turn),
+   keep the first 3 and last 20 messages verbatim, aim the summary at 20% of
+   the compressed span.
+2. Skill lifecycle (tools/skill_usage.py, agent/curator.py): only skills the
+   agent created itself are curated; they move active -&gt; stale -&gt; archived by
+   usage timestamps; pinned skills never move; archive, never delete.
+Run: python hermes_patterns.py
+&quot;&quot;&quot;
+from dataclasses import dataclass
+
+SMALL_WINDOW, SMALL_FLOOR = 512_000, 0.75
+
+def threshold(window: int, base=0.50) -&gt; int:
+    pct = max(base, SMALL_FLOOR) if window &lt; SMALL_WINDOW else base
+    return int(window * pct)
+
+def plan(msg_tokens: list[int], window: int, first=3, last=20, target=0.20):
+    total = sum(msg_tokens)
+    t = threshold(window)
+    if total &lt;= t:
+        return f&quot;{total:,} tokens &lt;= threshold {t:,}: no compression&quot;
+    middle = msg_tokens[first:len(msg_tokens) - last]
+    summary = int(sum(middle) * target)
+    after = sum(msg_tokens[:first]) + summary + sum(msg_tokens[-last:])
+    return (f&quot;{total:,} tokens &gt; threshold {t:,}: keep first {first} + last {last} messages, &quot;
+            f&quot;summarize {len(middle)} middle messages ({sum(middle):,} -&gt; ~{summary:,} tokens); &quot;
+            f&quot;after: ~{after:,} ({after / window:.0%} of window)&quot;)
+
+@dataclass
+class Skill:
+    name: str
+    created_by: str          # &quot;agent&quot; or &quot;user&quot;
+    days_since_use: int
+    pinned: bool = False
+    state: str = &quot;active&quot;
+
+def curate(skills, stale_after=30, archive_after=90):
+    for s in skills:
+        if s.created_by != &quot;agent&quot; or s.pinned:
+            continue                                  # user skills and pinned skills are never touched
+        if s.days_since_use &gt;= archive_after: s.state = &quot;archived (moved to .archive/, recoverable)&quot;
+        elif s.days_since_use &gt;= stale_after: s.state = &quot;stale&quot;
+    return skills
+
+if __name__ == &quot;__main__&quot;:
+    print(&quot;thresholds:&quot;, {w: threshold(w) for w in (128_000, 200_000, 1_000_000)})
+    conversation = [2_000, 1_500, 800] + [3_000] * 60 + [1_200] * 20
+    for window in (200_000, 1_000_000):
+        print(f&quot;window {window:&gt;9,}:&quot;, plan(conversation, window))
+    print()
+    for s in curate([Skill(&quot;deploy-staging&quot;, &quot;agent&quot;, 5), Skill(&quot;old-migration-fix&quot;, &quot;agent&quot;, 45),
+                     Skill(&quot;2025-report-format&quot;, &quot;agent&quot;, 120), Skill(&quot;pinned-runbook&quot;, &quot;agent&quot;, 200, pinned=True),
+                     Skill(&quot;my-writing-style&quot;, &quot;user&quot;, 300)]):
+        print(f&quot;  {s.name:&lt;20} by {s.created_by:&lt;6} unused {s.days_since_use:&gt;3}d -&gt; {s.state}&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>thresholds: {128000: 96000, 200000: 150000, 1000000: 500000}
+window   200,000: 208,300 tokens &gt; threshold 150,000: keep first 3 + last 20 messages, summarize 60 middle messages (180,000 -&gt; ~36,000 tokens); after: ~64,300 (32% of window)
+window 1,000,000: 208,300 tokens &lt;= threshold 500,000: no compression
+
+  deploy-staging       by agent  unused   5d -&gt; active
+  old-migration-fix    by agent  unused  45d -&gt; stale
+  2025-report-format   by agent  unused 120d -&gt; archived (moved to .archive/, recoverable)
+  pinned-runbook       by agent  unused 200d -&gt; active
+  my-writing-style     by user   unused 300d -&gt; active</code></pre>
+<p>(The 30- and 90-day thresholds in the curator half are illustrative; Hermes derives transitions from usage timestamps and a configurable interval.)</p>
+
+<h3>The summary prefix, and what went wrong before it</h3>
+<p>The most instructive object in the repository may be the text Hermes puts in front of a compaction summary. It is long, and its comments record why each clause exists<span class="cite" data-r="4"></span>. In summary, it tells the model that the summary is reference material from a previous context window, not instructions; that requests mentioned in it were already handled; that only the latest user message after the summary is the active task, and if there is none it should wait; that topic overlap is not a reason to resume old work; that words like "stop" or "never mind" end in-flight work; that the persistent memory files remain authoritative; and that tools remain fully active.</p>
+<p>Each clause is a fix for an observed failure. A comment records that an earlier, stricter "reference only" framing caused the agent to stop using tools, with seven consecutive narration-only turns after a compaction on a production deployment, which is why "your tools remain fully active" was added. Another records that an earlier carve-out let the agent resume stale tasks whenever the topic overlapped<span class="cite" data-r="4"></span>. This is the clearest public evidence of a point the <a href="#compaction">Compaction</a> page makes in the abstract: the words around a summary change behaviour as much as the summary does, and they need their own regression tests.</p>
+
+<h3>Memory: two small files</h3>
+<p>Curated memory is deliberately small: the memory tool caps <code>MEMORY.md</code> at 2,200 characters and <code>USER.md</code> at 1,375 by default<span class="cite" data-r="4"></span>. Small caps force the agent to keep only what is worth keeping, and they keep the frozen memory snapshot in the system prompt cheap (see <a href="#caching">Caching</a>). Everything else goes to searchable session history.</p>
+
+<h3>The learning loop, as code</h3>
+<p>Three mechanisms make "the agent writes its own skills" safe enough to run:</p>
+<ul>
+<li><b>Background review.</b> After a turn, Hermes may fork the agent in a background thread, replay the conversation snapshot, and ask whether any skill or memory should be saved or updated. Writes go straight to the stores; the main conversation is never touched. The fork inherits the parent's provider, model and cached system prompt, so it hits the same prompt cache, and it runs under a restricted tool whitelist<span class="cite" data-r="4"></span>.</li>
+<li><b>Provenance.</b> Every skill write records its origin: a skill created by the background review is marked as agent-created, while one the user asked for belongs to the user. The marker is written explicitly, never inferred from the file's location<span class="cite" data-r="4"></span>.</li>
+<li><b>The curator.</b> When the agent is idle and the last run is old enough, a curator moves agent-created skills through <code>active → stale → archived</code> based on usage, and can fork an agent to consolidate or patch them. Its invariants: only agent-created skills are touched, pinned skills never move, and nothing is deleted, only archived where it can be recovered<span class="cite" data-r="4"></span>.</li>
+</ul>
+<p>Skills from outside get different treatment: an install-time guard scans externally sourced skills with static patterns, with trust tiers for built-in, trusted and community sources, and community skills with findings are blocked unless forced. Its docstring is candid about a gap: static patterns cannot tell where a dynamic file write is aimed<span class="cite" data-r="4"></span>.</p>
+
+<h2>The open problem, partly answered</h2>
+<p>Self-written skills are self-written instructions, and a wrong skill is loaded confidently every time it matches. Hermes's answer, read from the code above, is provenance plus lifecycle: know which skills the agent wrote, track their use, let unused ones go stale and archive them, and never let automation touch what the user wrote or pinned. What it does not do is verify a skill's <i>correctness</i>: a frequently used wrong skill stays active. Running a skill's own examples as regression tests before promotion would close that gap, and measuring how often it happens is experiment E8 on the <a href="#research">Research</a> page.</p>
+
+<h2>Steal this</h2>
+<ul><li>One interface for execution backends.</li><li>Tiered prompt assembly with a no-mid-session-change rule.</li><li>Compression with lineage.</li><li>Treating the harness as a data generator for the model.</li><li>A small-window threshold floor so compaction does not thrash.</li><li>A summary prefix whose every clause is a regression fix.</li><li>Background review in a forked agent that shares the prompt cache.</li><li>Skill provenance, lifecycle states, and archive-never-delete curation.</li><li>Refunding iterations spent in code mode.</li></ul>
+<h2>How to study it further</h2>
+<p>Read the developer-guide architecture page, then <code>agent/conversation_loop.py</code> and the prompt builder. Export one session as a trajectory and inspect what a training example looks like.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Nous Research. <a href="https://hermesagent.com/docs">Hermes Agent documentation</a>. 2026.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture (developer guide)</a>. 2026.</li>
+<li><a href="https://dev.to/crabtalk/hermes-agent-what-nous-research-built-m5b">Hermes Agent: what Nous Research built</a>. DEV Community, 2026.</li>
+<li><a href="https://github.com/NousResearch/hermes-agent">NousResearch/hermes-agent source code</a>, commit 45939bb5 (8 December 2026): <code>agent/context_compressor.py</code>, <code>agent/iteration_budget.py</code>, <code>agent/background_review.py</code>, <code>agent/curator.py</code>, <code>tools/memory_tool.py</code>, <code>tools/skill_usage.py</code>, <code>tools/skill_provenance.py</code>, <code>tools/skills_guard.py</code>.</li>
+</ol>

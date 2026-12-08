@@ -1,0 +1,52 @@
+<header class="ph"><div class="eb">Harnesses · comparison</div><h1>Side by side</h1>
+<p class="lead">Six harnesses, the same primitives, different defaults. This page puts them on two axes, lets you compare all six on any one dimension, and draws out the four design splits that matter when you build your own.</p>
+<div class="meta"><span>Interactive comparison</span></div></header>
+
+<p class="thesis">Coding harnesses converge; assistants diverge. The differences that matter are in what surrounds the loop, and in where limits are enforced.</p>
+
+<h2>A qualitative map</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 380" role="img" aria-label="Qualitative map: core size on the horizontal axis, enforcement strength on the vertical">
+<defs><marker id="cm1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<path class="ln" d="M80 340H740" marker-end="url(#cm1)"/><path class="ln" d="M80 340V20" marker-end="url(#cm1)"/>
+<text class="sm" x="560" y="368">core does more, built in →</text><text class="sm" x="12" y="40">kernel-level,</text><text class="sm" x="12" y="56">per action</text><text class="sm" x="12" y="316">none by</text><text class="sm" x="12" y="332">default</text><text class="sm" x="12" y="186">perimeter</text>
+<g data-t="Pi" data-d="Bottom left: four tools, a tiny prompt, no permission system by default. Isolation is the user's job (run it in a container). Everything else is an extension."><circle class="t" cx="140" cy="300" r="11"/><text class="h" x="158" y="305">Pi</text><text class="sm" x="158" y="322">4 tools, no gates, extensions</text></g>
+<g data-t="Codex" data-d="Top, left of centre: a small tool set, but the strongest default OS enforcement (bubblewrap + seccomp, Seatbelt, Windows sandbox) and an egress proxy."><circle class="b" cx="330" cy="70" r="11"/><text class="h" x="348" y="66">Codex</text><text class="sm" x="348" y="84">few tools, strong OS sandbox</text></g>
+<g data-t="DeepSeek Harness" data-d="Middle: everything is a plugin; safety comes from preset bundles of approval and sandbox services (Landlock, Seatbelt, restricted tokens)."><circle class="a" cx="470" cy="130" r="11"/><text class="h" x="488" y="126">DeepSeek Harness</text><text class="sm" x="488" y="144">everything a plugin; presets</text></g>
+<g data-t="Claude Code" data-d="Top right: a large core (dozens of built-in tools, hooks, skills, plugins, subagents) with per-action policy: modes, rules, classifier, hooks and a shell sandbox."><circle class="b" cx="640" cy="90" r="11"/><text class="h" x="580" y="56">Claude Code</text><text class="sm" x="560" y="72">large core, per-action policy</text></g>
+<g data-t="OpenClaw" data-d="Middle right: a gateway that does a lot (channels, lanes, time, memory) and a perimeter model: allowlists, tool policy, exec approvals, Docker for non-main contexts."><circle class="r" cx="560" cy="190" r="11"/><text class="h" x="578" y="195">OpenClaw</text><text class="sm" x="578" y="212">gateway, perimeter</text></g>
+<g data-t="Hermes" data-d="Lower right: many built-in tools and a learning loop; isolation comes mainly from choosing an execution backend (Docker, SSH, serverless)."><circle class="t" cx="660" cy="250" r="11"/><text class="h" x="560" y="272">Hermes</text><text class="sm" x="560" y="288">many tools, backend isolation</text></g>
+</svg>
+<figcaption>Click a dot. Placement follows each harness's documented defaults, not a measurement; defaults matter because most users never change them.</figcaption>
+</figure>
+
+<h2>Compare all six on one dimension</h2>
+<div class="w" id="cmpSim"><div class="wh"><b>Simulator</b> · Pick a dimension</div><div class="cmp" id="cmpBtns"></div><div class="cards" id="cmpCards"></div></div>
+
+<h2>The four design splits</h2>
+<h3>1. Where the loop lives</h3>
+<p>Claude Code, Codex, Pi and DeepSeek Harness run a loop per user process. OpenClaw and Hermes run a long-lived gateway that owns sessions for many channels and starts loops on messages, timers and webhooks. Once a harness has a gateway it needs session keys, lanes and queue modes (see <a href="#sessions">Sessions</a>); a CLI does not.</p>
+<h3>2. Per-action evaluation versus a perimeter</h3>
+<p>Claude Code and Codex evaluate each action: rules, modes, classifiers, escalation. That catches more but interrupts more, which is why approval fatigue is a measured problem<span class="cite" data-r="1"></span>. OpenClaw draws a perimeter: who may talk, which tools each context gets, which contexts are sandboxed. That is simpler to reason about but trusts everything inside the line. Pi delegates the whole question to the environment.</p>
+<h3>3. Memory in the repository versus memory in the agent</h3>
+<p>Coding harnesses keep memory in the repository: instruction files, docs, git history, and OpenAI's advice to treat the repository as the system of record<span class="cite" data-r="2"></span>. Assistants keep memory in the agent: daily logs, curated profiles, self-written skills. The first is reviewable by a team; the second personalizes but needs governance.</p>
+<h3>4. Fixed features versus composition</h3>
+<p>Claude Code and Hermes ship features; Pi and DeepSeek Harness ship composition (extensions, plugins, presets). Composition makes experiments cheap and safety guarantees harder: you have to verify that the safety pieces are actually loaded.</p>
+
+<h2>Choosing a starting point</h2>
+<table class="stack"><thead><tr><th>You are building</th><th>Start from</th><th>Why</th></tr></thead><tbody>
+<tr><td>A coding agent for a team</td><td>Codex or Claude Code patterns</td><td>OS sandbox, policy layers, repository memory</td></tr>
+<tr><td>A research harness</td><td>Pi</td><td>Minimal baseline; add one feature per experiment</td></tr>
+<tr><td>A personal or support assistant on chat apps</td><td>OpenClaw patterns</td><td>Gateway, lanes, queue modes, time triggers</td></tr>
+<tr><td>An agent that improves with use</td><td>Hermes patterns</td><td>Skills from experience, searchable sessions, trajectories</td></tr>
+<tr><td>A platform others extend</td><td>DeepSeek Harness patterns</td><td>DI host, seams, typed events, presets</td></tr>
+</tbody></table>
+<p>Benchmark work comparing harnesses on the same model finds that the harness changes success rate, cost and speed materially, so measure your own choice rather than inheriting a leaderboard ranking<span class="cite" data-r="3"></span><span class="cite" data-r="4"></span>.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026.</li>
+<li>OpenAI. <a href="https://openai.com/index/harness-engineering/">Harness engineering</a>. February 2026.</li>
+<li><a href="https://arena.ai/blog/coding-agents-harness-tax/">Coding agents and the harness tax</a>. Arena, 2026.</li>
+<li><a href="https://keyholesoftware.com/ai-harness-benchmarks-task-success-cost-speed-and-reliability-by-agent-harness/">AI harness benchmarks by agent harness</a>. Keyhole Software, 2026.</li>
+</ol>

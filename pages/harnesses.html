@@ -1,0 +1,33 @@
+<header class="ph"><div class="eb">Harnesses</div><h1>How to read the harness deep dives</h1>
+<p class="lead">Each harness has its own section, with one page per subsystem written from its source code or, for Claude Code, from its documentation and a published source analysis. This page explains the template, the sources, and the commits the pages were read at.</p></header>
+
+<h2>One template, seven harnesses</h2>
+<p>Every harness section uses the same subsystem split, so you can compare like with like across harnesses, and every subsystem page links back to the primitive page that explains the general idea:</p>
+<table class="stack"><thead><tr><th>Subsystem page</th><th>Primitive pages it builds on</th></tr></thead><tbody>
+<tr><td>Agent loop</td><td><a href="#agent-loop">Agent loop</a></td></tr>
+<tr><td>System prompt and context</td><td><a href="#context">Context</a>, <a href="#caching">Caching</a></td></tr>
+<tr><td>Tools</td><td><a href="#tools">Tools</a></td></tr>
+<tr><td>Compaction (and memory, where the harness has it)</td><td><a href="#compaction">Compaction</a>, <a href="#memory">Memory</a></td></tr>
+<tr><td>Sessions</td><td><a href="#sessions">Sessions</a></td></tr>
+<tr><td>Extensions and configuration</td><td><a href="#tools">Tools</a>, <a href="#orchestration">Orchestration</a></td></tr>
+<tr><td>Providers</td><td><a href="#caching">Caching</a></td></tr>
+<tr><td>Safety (sandbox, permissions, trust)</td><td><a href="#sandboxing">Sandboxing</a>, <a href="#permissions">Permissions</a></td></tr>
+</tbody></table>
+
+<h2>Sources and commits</h2>
+<table class="stack"><thead><tr><th>Harness</th><th>Read from</th><th>Commit</th></tr></thead><tbody>
+<tr><td><a href="#pi">Pi</a></td><td>badlogic/pi-mono source and docs</td><td>64dec65, 8 Dec 2026</td></tr>
+<tr><td><a href="#codex">Codex</a></td><td>openai/codex source, prompts and OpenAI's engineering posts</td><td>39d657f, 8 Dec 2026</td></tr>
+<tr><td><a href="#openclaw">OpenClaw</a></td><td>openclaw/openclaw source and documentation</td><td>ba23dfcfb, 8 Dec 2026</td></tr>
+<tr><td><a href="#hermes">Hermes Agent</a></td><td>NousResearch/hermes-agent source and documentation</td><td>45939bb5, 8 Dec 2026</td></tr>
+<tr><td><a href="#deepseek">DeepSeek Harness</a></td><td>deepseek-ai/deepseek-harness source and in-repo design docs</td><td>da0d9842, 5 Dec 2026</td></tr>
+<tr><td><a href="#opencode">OpenCode</a></td><td>sst/opencode source, <code>specs/v2</code> design specs and in-repo AGENTS.md</td><td>87b75a22, 8 Dec 2026</td></tr>
+<tr><td><a href="#claude-code">Claude Code</a></td><td>Anthropic's documentation and the <i>Dive into Claude Code</i> source analysis (v2.1.88); not open source</td><td>n/a</td></tr>
+</tbody></table>
+<p>Code moves fast. Every factual claim names the file it came from, so you can check it against the current version before you rely on it.</p>
+
+<h2>Working code</h2>
+<p>Each subsystem page includes a Python port of the mechanism it describes, run before publishing with its output shown. The ports reproduce control flow and rules, not every edge case; where a port simplifies something the real code handles more carefully, the page says so.</p>
+
+<h2>Status</h2>
+<p>Pi (nine pages) and OpenCode (seven pages, split along its own architecture: admission and steps, prompts and agents, tools, compaction, permissions, sessions and snapshots) are complete. The other harnesses currently have a single deep overview page each and are being split into the same subsystem pages, in this order: Codex, OpenClaw, Hermes, DeepSeek Harness, Claude Code.</p>

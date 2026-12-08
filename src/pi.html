@@ -1,0 +1,82 @@
+<header class="ph"><div class="eb">Harnesses · Pi</div><h1>Pi</h1>
+<p class="lead">A deliberately small coding agent with a carefully engineered core, and the engine inside OpenClaw. This section reads the source of pi-mono at commit 64dec65 (8 December 2026) subsystem by subsystem. Start here for the map, then follow the sub-pages.</p>
+<div class="meta"><span>TypeScript monorepo</span><span>MIT</span><span>9 pages</span></div></header>
+
+<p class="thesis">Every feature must justify its tokens, and everything left out of the core comes back as something the user can see and change.</p>
+<p>Mario Zechner, the author of libGDX, built Pi after finding commercial harnesses opaque and hard to customize; his launch post explains each omission<span class="cite" data-r="1"></span>. Pi matters beyond its own users for two reasons: OpenClaw imports its agent core as a library (see <a href="#openclaw">OpenClaw</a>), and it is the cleanest baseline for measuring what any other harness feature buys<span class="cite" data-r="2"></span>. It is also the most readable production harness available, which is why it gets the most detailed treatment in these docs.</p>
+
+<h2>The sub-pages</h2>
+<table class="stack"><thead><tr><th>Page</th><th>What it covers</th><th>Runnable</th></tr></thead><tbody>
+<tr><td><a href="#pi-loop">The agent loop</a></td><td>The Agent class and its two queues, <code>runLoop</code> line by line, tool batching, events, failure handling, retry classification and backoff</td><td><code>pi_loop.py</code></td></tr>
+<tr><td><a href="#pi-prompt">System prompt and context</a></td><td>Every prompt section, AGENTS.md/CLAUDE.md discovery, SYSTEM.md overrides, the skills index, prompt changes as system-message patches</td><td><code>pi_prompt.py</code></td></tr>
+<tr><td><a href="#pi-tools">Tools</a></td><td>Schemas and descriptions, output limits, the edit tool's exact-then-fuzzy matching and line-ending preservation, process-tree handling in bash</td><td><code>pi_edit.py</code></td></tr>
+<tr><td><a href="#pi-compaction">Compaction</a></td><td>Three automatic cases and their guards, the cut-point algorithm, split turns, summarizer input, the three prompts, file lists</td><td><code>pi_compaction.py</code></td></tr>
+<tr><td><a href="#pi-sessions">Sessions</a></td><td>The JSONL tree, entry types, the leaf pointer, branch summaries, context rebuild, the write path</td><td><code>pi_sessions.py</code></td></tr>
+<tr><td><a href="#pi-extensions">Extensions, skills, packages</a></td><td>Loading, the API, every event, handler composition, MCP exposure levels, code mode</td><td><code>pi_extensions.py</code></td></tr>
+<tr><td><a href="#pi-providers">Providers (pi-ai)</a></td><td>APIs versus providers, the streaming contract, cross-model handoff, per-provider cache strategies</td><td><code>pi_ai_model.py</code></td></tr>
+<tr><td><a href="#pi-safety">Trust and safety</a></td><td>The stated security model, project trust and its gaps, four isolation recipes, adding approval back</td><td>none</td></tr>
+</tbody></table>
+
+<h2>The packages</h2>
+<p>Pi is a monorepo. The pieces that matter for harness engineering<span class="cite" data-r="3"></span>:</p>
+<table class="stack"><thead><tr><th>Package</th><th>What it is</th></tr></thead><tbody>
+<tr><td><code>ai</code></td><td>One streaming API over many providers, with model discovery and authentication</td></tr>
+<tr><td><code>agent</code></td><td>The provider-independent agent loop (<code>agent-loop.ts</code>, about 950 lines) and agent state; this is what OpenClaw embeds</td></tr>
+<tr><td><code>coding-agent</code></td><td>The <code>pi</code> CLI: tools, system prompt, sessions, compaction, extensions, terminal UI modes</td></tr>
+<tr><td><code>tui</code></td><td>The terminal UI library with differential rendering</td></tr>
+<tr><td><code>codemode</code>, <code>mcp</code></td><td>Sandboxed JavaScript whose only capability is calling injected tools; a standalone MCP client</td></tr>
+<tr><td><code>durable</code>, <code>env</code></td><td>A durable conversation and task runtime, and remote execution environments over SSH</td></tr>
+<tr><td><code>schema</code>, <code>telemetry</code>, <code>evals</code></td><td>JSON Schema validation without <code>eval</code>, telemetry contracts, evaluation tooling</td></tr>
+</tbody></table>
+<p>Two of these are worth noticing against the launch post's list of omissions. MCP and code mode now exist, but as packages and built-in extensions under <code>coding-agent/src/extensions</code> (<code>mcp</code>, <code>codemode</code>, <code>tool-search</code>), not as part of the core loop. The minimalism moved from "not available" to "not in the core and not on by default".</p>
+<figure class="ix">
+<svg viewBox="0 0 760 330" role="img" aria-label="Pi architecture">
+<defs><marker id="pi1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="pi-ai: providers" data-d="One API over four base provider APIs, papering over quirks such as field names, max_tokens naming and reasoning formats. Context serializes to JSON and resumes on any model; when the model changes, the other model's thinking blocks are dropped while text and tool calls are kept. Abort propagates through tool calls, returning partial results."><rect class="b" x="20" y="20" width="220" height="130" rx="12"/><text class="h" x="36" y="44">pi-ai</text><text class="sm" x="36" y="68">4 base provider APIs</text><text class="sm" x="36" y="88">portable JSON context</text><text class="sm" x="36" y="108">switch model mid-session</text><text class="sm" x="36" y="128">abort with partial results</text></g>
+<g data-t="pi-agent-core: the loop" data-d="Run tool calls, append results, repeat until the model stops. No step limit. Messages typed during a run are queued and injected after the current turn. This package is what OpenClaw embeds."><rect class="t" x="270" y="20" width="220" height="130" rx="12"/><text class="h" x="286" y="44">pi-agent-core</text><text class="sm" x="286" y="68">plain tool loop, no step cap</text><text class="sm" x="286" y="88">queued user messages</text><text class="sm" x="286" y="108">embedded by OpenClaw</text></g>
+<g data-t="Four tools" data-d="read, write, edit, bash. Arguments validated with TypeBox and AJV. Each tool result has two parts: content for the model and a details payload for the UI, so the model never pays tokens for presentation."><rect class="a" x="520" y="20" width="220" height="130" rx="12"/><text class="h" x="536" y="44">Four tools</text><text class="sm" x="536" y="68">read · write · edit · bash</text><text class="sm" x="536" y="88">TypeBox + AJV validation</text><text class="sm" x="536" y="108">result = model part +</text><text class="sm" x="536" y="124">UI details part</text></g>
+<g data-t="Terminal UI" data-d="Writes into the terminal's own scrollback instead of an alternate screen, so native search and scrolling work. Redraws only from the first changed line and wraps updates in synchronized-output sequences to avoid flicker. Shows tool arguments while they stream by parsing partial JSON."><rect class="bx" x="20" y="190" width="220" height="110" rx="12"/><text class="h" x="36" y="214">Terminal UI</text><text class="sm" x="36" y="238">scrollback, differential</text><text class="sm" x="36" y="256">redraw, streaming args</text></g>
+<g data-t="Sessions" data-d="Continue, resume and branch sessions; export a session to HTML to share or review."><rect class="bx" x="270" y="190" width="220" height="110" rx="12"/><text class="h" x="286" y="214">Sessions</text><text class="sm" x="286" y="238">continue · resume · branch</text><text class="sm" x="286" y="256">export to HTML</text></g>
+<g data-t="Extensions" data-d="A typed TypeScript extension API: add tools, change context handling, add skills, reshape the UI. Users routinely ask Pi to write its own extensions. Subagents, plan mode, MCP and permission gates can all be built here if you want them."><rect class="r" x="520" y="190" width="220" height="110" rx="12"/><text class="h" x="536" y="214">Extensions</text><text class="sm" x="536" y="238">tools, context, skills, UI</text><text class="sm" x="536" y="256">"ask Pi to build it"</text></g>
+<path class="ln" d="M240 85H268" marker-end="url(#pi1)"/><path class="ln" d="M490 85H518" marker-end="url(#pi1)"/><path class="ln" d="M380 150V188" marker-end="url(#pi1)"/><path class="ln" d="M630 190V152" marker-end="url(#pi1)"/>
+</svg>
+<figcaption>Click a box. Three packages make the agent; the extension box is where everything other harnesses build in goes.</figcaption>
+</figure>
+
+<h2>One request, across the sub-pages</h2>
+<ol class="walk">
+<li><b>Start-up.</b> Settings load; if the project has protected resources, a trust decision is made first (<a href="#pi-safety">Trust and safety</a>). Context files are found from the global directory down to the working directory, skills are indexed, and the system prompt is built as named sections (<a href="#pi-prompt">System prompt</a>). Extensions load and register tools, commands and handlers (<a href="#pi-extensions">Extensions</a>).</li>
+<li><b>You type.</b> An <code>input</code> handler may intercept it; otherwise the <code>Agent</code> starts a run, or, if one is active, the message joins the steering or follow-up queue (<a href="#pi-loop">Agent loop</a>).</li>
+<li><b>The model is called</b> through pi-ai, which converts Pi's messages for the target provider, drops another model's thinking, and sends any prompt changes in the most cache-preserving form that provider supports (<a href="#pi-providers">Providers</a>).</li>
+<li><b>Tools run</b>: arguments validated, <code>tool_call</code> handlers may block or patch, calls execute in parallel with results in call order, file mutations queued per file, outputs truncated with continuations or temp files (<a href="#pi-tools">Tools</a>).</li>
+<li><b>Everything is appended</b> to the session tree as entries with parent pointers; nothing is rewritten (<a href="#pi-sessions">Sessions</a>).</li>
+<li><b>After the run</b>, the session checks whether to retry a transient error with backoff, or to compact because of overflow or the threshold, cutting only at user or assistant messages and summarizing a split turn separately (<a href="#pi-loop">Agent loop</a>, <a href="#pi-compaction">Compaction</a>).</li>
+</ol>
+
+<h2>Each omission at launch, and its replacement</h2>
+<table class="stack"><thead><tr><th>Left out</th><th>Stated reason</th><th>What replaces it</th></tr></thead><tbody>
+<tr><td>Permission prompts</td><td>Once an agent can run code and reach the network, prompts and allowlists are mostly theatre</td><td>Run Pi inside a container or VM you control</td></tr>
+<tr><td>MCP</td><td>Large tool schemas cost tokens on every call</td><td>CLI tools with a README the agent reads when needed</td></tr>
+<tr><td>Built-in subagents</td><td>Opaque: you cannot see what the child did</td><td>Start another Pi in tmux, or write an extension</td></tr>
+<tr><td>Plan mode</td><td>A mode is hidden state</td><td>Ask for a plan written to a file you can edit</td></tr>
+<tr><td>Background bash</td><td>Hidden processes are hard to observe</td><td>tmux panes the user can watch</td></tr>
+<tr><td>To-do tool</td><td>Adds schema and confuses models</td><td>A TODO.md in the repository</td></tr>
+</tbody></table>
+<p>Since launch, some of these have come back as opt-in extensions (MCP, code mode, tool search), but none is in the core loop. The reasons are from the launch post<span class="cite" data-r="1"></span>. Notice the pattern: each replacement moves state from inside the harness to somewhere the user can inspect with ordinary tools.</p>
+
+
+
+<h2>Why minimal works</h2>
+<p>Frontier models have been trained heavily on coding-agent trajectories, so they already know how to explore with shell commands and edit files; a large system prompt mostly restates that<span class="cite" data-r="1"></span>. Pi was submitted to Terminal-Bench 2.0 with Claude Opus 4.5 and placed competitively against much larger harnesses<span class="cite" data-r="2"></span>, and a 2026 comparison of harnesses on the same model included it alongside Claude Code and Codex<span class="cite" data-r="4"></span>. The research lesson: a harness feature is a hypothesis, and Pi on the same model is the control.</p>
+
+
+<h2>Steal this (summary)</h2>
+<p>Each sub-page ends with its own list. The five ideas most worth taking into any harness: the two-queue loop with steering and follow-ups; failing every tool call from a truncated reply; prompt changes as section patches that never rewrite the leading system message; compaction guards against stale usage and repeated recovery; and a session tree with a leaf pointer, so branching never rewrites history.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li><a href="https://rednafi.com/misc/pi-harness/">The irrational effectiveness of the Pi harness</a>. rednafi, 2026.</li>
+<li><a href="https://github.com/badlogic/pi-mono">pi-mono source code</a>, commit 64dec65 (8 December 2026).</li>
+<li><a href="https://keyholesoftware.com/ai-harness-benchmarks-task-success-cost-speed-and-reliability-by-agent-harness/">AI harness benchmarks: task success, cost, speed and reliability by agent harness</a>. Keyhole Software, 2026.</li>
+</ol>

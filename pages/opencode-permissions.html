@@ -1,0 +1,117 @@
+<header class="ph"><div class="eb">OpenCode · Permissions</div><h1>OpenCode: permissions</h1>
+<p class="lead">OpenCode's permission system is a small rule language: each rule is an action, a resource pattern and an effect. Layers of rules are matched last-match-wins, saved approvals can settle only what would otherwise be asked, and a call touching several resources takes the strictest answer. From <code>core/src/permission/policy.ts</code>, <code>plugin/agent.ts</code> and <code>specs/v2/tools.md</code> at commit 87b75a22.</p>
+<div class="meta"><span>Runnable: oc_permission.py</span></div></header>
+
+<p>Pi has no permission system by design; Claude Code and Codex have elaborate ones. OpenCode's is in between and unusually easy to reason about, because the whole evaluation fits in a few rules.</p>
+<blockquote><ol>
+<li><b>The rule</b></li>
+<li><b>Layers and last match</b></li>
+<li><b>Saved approvals</b>: what they can and cannot settle</li>
+<li><b>Several resources</b>: deny over ask over allow</li>
+<li><b>Who asks</b>: tools, not the registry</li>
+<li><b>Agents as permission sets</b></li>
+<li><b>A runnable model</b></li>
+</ol></blockquote>
+
+<h2>The rule</h2>
+<p>A rule is <code>{action, resource, effect}</code>, with wildcards in action and resource, and effect one of allow, ask or deny<span class="cite" data-r="1"></span>. Actions are things like <code>read</code>, <code>edit</code>, <code>shell</code>, <code>external_directory</code>; resources are paths, patterns or commands. With no matching rule the answer is <b>ask</b><span class="cite" data-r="1"></span>: unknown means a human decides.</p>
+
+<h2>Layers and last match</h2>
+<p>Rules come in layers: defaults, then the agent's rules, then session overrides. They are evaluated in order and <b>the last matching rule wins</b><span class="cite" data-r="1"></span>. That makes rule sets easy to write: start broad, then add exceptions after them. Explore's set is a good example: deny everything, then allow specific actions, then ask for <code>*.env</code>, then allow <code>*.env.example</code><span class="cite" data-r="2"></span>. Read in order, each line is an exception to the lines before.</p>
+
+<h2>Saved approvals</h2>
+<p>When the user answers "always" to a prompt, the approval is saved. The policy treats saved approvals as a fallback that can only settle an <b>ask</b><span class="cite" data-r="1"></span>. If a rule says deny, no saved approval overrides it; if a rule says allow, there is nothing to settle. This is the right asymmetry: a user's convenience can lower friction, never lower a configured floor.</p>
+
+<h2>Several resources</h2>
+<p>One call can touch several resources, such as a patch editing three files. <code>evaluateAll</code> evaluates each and combines with deny over ask over allow<span class="cite" data-r="1"></span>: one denied file denies the call, one file needing approval makes the whole call ask.</p>
+
+<h2>Who asks</h2>
+<p>The tools spec says trusted tools "formulate and sequence their own permission requests"; the registry does not inject a generic check<span class="cite" data-r="3"></span>. That is a deliberate choice. A generic check would know only the tool name and raw input; the edit tool knows that the target is outside the project and so asks <code>external_directory</code> first, then <code>edit</code><span class="cite" data-r="4"></span>. The cost is that every tool author must remember to ask; the benefit is that requests are precise.</p>
+<p>Two edge rules from the policy: an agent with no permission configuration gets deny-all, not allow-all; and publishing an artifact requires an explicit rule naming that action, so a wildcard allow does not cover it<span class="cite" data-r="1"></span>.</p>
+
+<h2>Agents as permission sets</h2>
+<p>Because agents carry rules, switching agent changes what is allowed without any other mechanism. Plan denies edits except to plan files; General denies asking the user questions and spawning subagents; Title and Summary deny every tool<span class="cite" data-r="2"></span>. See the agents table on <a href="#opencode-prompt">Prompts</a>.</p>
+
+<h2>A runnable model</h2>
+<p><code>oc_permission.py</code> implements layered last-match evaluation, the saved-approval fallback and multi-resource combination, with a Build-like and an Explore-like rule set.</p>
+<pre data-lang="python" data-file="oc_permission.py"><code>&quot;&quot;&quot;OpenCode v2 permission evaluation, from packages/core/src/permission/policy.ts.
+
+  * a rule is (action, resource, effect) with * and ? wildcards
+  * OVERRIDE layers are last-match-wins: defaults -&gt; agent -&gt; session; a later
+    layer&#x27;s match beats an earlier layer&#x27;s
+  * FALLBACK layers (saved approvals) only settle an &quot;ask&quot;; they never change a
+    deny or an allow from the base policy
+  * no match at all -&gt; ask
+  * several resources in one call combine as deny &gt; ask &gt; allow
+Contrast: Claude Code evaluates deny, then ask, then allow, regardless of order.
+Run: python oc_permission.py
+&quot;&quot;&quot;
+from fnmatch import fnmatchcase as m
+
+def last_match(rules, action, resource):
+    for r in reversed(rules):
+        if m(action, r[0]) and m(resource, r[1]): return r
+    return None
+
+def evaluate(layers, saved, action, resource):
+    hit = None
+    for rules in reversed(layers):                 # newest override layer first
+        hit = last_match(rules, action, resource)
+        if hit: break
+    if hit is None or hit[2] == &quot;ask&quot;:
+        s = last_match(saved, action, resource)    # fallback settles only asks
+        if s: return s[2], &quot;saved approval&quot;
+    return (hit[2], f&quot;rule {hit[:2]}&quot;) if hit else (&quot;ask&quot;, &quot;no rule matched&quot;)
+
+def evaluate_all(layers, saved, action, resources):
+    order = {&quot;deny&quot;: 2, &quot;ask&quot;: 1, &quot;allow&quot;: 0}
+    return max((evaluate(layers, saved, action, r) for r in resources), key=lambda x: order[x[0]])
+
+if __name__ == &quot;__main__&quot;:
+    defaults = [(&quot;*&quot;, &quot;*&quot;, &quot;ask&quot;), (&quot;read&quot;, &quot;*&quot;, &quot;allow&quot;), (&quot;read&quot;, &quot;*.env&quot;, &quot;ask&quot;), (&quot;read&quot;, &quot;*.env.example&quot;, &quot;allow&quot;)]
+    explore = [(&quot;*&quot;, &quot;*&quot;, &quot;deny&quot;), (&quot;read&quot;, &quot;*&quot;, &quot;allow&quot;), (&quot;read&quot;, &quot;*.env&quot;, &quot;ask&quot;), (&quot;grep&quot;, &quot;*&quot;, &quot;allow&quot;), (&quot;shell&quot;, &quot;*&quot;, &quot;allow&quot;)]
+    session = [(&quot;shell&quot;, &quot;rm *&quot;, &quot;deny&quot;)]
+    saved = [(&quot;edit&quot;, &quot;src/*&quot;, &quot;allow&quot;), (&quot;shell&quot;, &quot;rm *&quot;, &quot;allow&quot;)]
+    for agent, layers in ((&quot;build&quot;, [defaults, session]), (&quot;explore&quot;, [defaults, explore, session])):
+        print(f&quot;-- {agent} agent&quot;)
+        for a, r in [(&quot;read&quot;, &quot;src/app.ts&quot;), (&quot;read&quot;, &quot;.env&quot;), (&quot;read&quot;, &quot;.env.example&quot;), (&quot;edit&quot;, &quot;src/app.ts&quot;),
+                     (&quot;edit&quot;, &quot;README.md&quot;), (&quot;shell&quot;, &quot;rm -rf build&quot;), (&quot;shell&quot;, &quot;pytest&quot;)]:
+            eff, why = evaluate(layers, saved, a, r)
+            print(f&quot;   {a:&lt;6}{r:&lt;16}-&gt; {eff:&lt;6} ({why})&quot;)
+    print(&quot;-- one call touching three files (build):&quot;,
+          evaluate_all([defaults, session], saved, &quot;edit&quot;, [&quot;src/a.ts&quot;, &quot;src/b.ts&quot;, &quot;infra/prod.tf&quot;]))
+</code></pre>
+<pre data-lang="text" data-file="output"><code>-- build agent
+   read  src/app.ts      -&gt; allow  (rule (&#x27;read&#x27;, &#x27;*&#x27;))
+   read  .env            -&gt; ask    (rule (&#x27;read&#x27;, &#x27;*.env&#x27;))
+   read  .env.example    -&gt; allow  (rule (&#x27;read&#x27;, &#x27;*.env.example&#x27;))
+   edit  src/app.ts      -&gt; allow  (saved approval)
+   edit  README.md       -&gt; ask    (rule (&#x27;*&#x27;, &#x27;*&#x27;))
+   shell rm -rf build    -&gt; deny   (rule (&#x27;shell&#x27;, &#x27;rm *&#x27;))
+   shell pytest          -&gt; ask    (rule (&#x27;*&#x27;, &#x27;*&#x27;))
+-- explore agent
+   read  src/app.ts      -&gt; allow  (rule (&#x27;read&#x27;, &#x27;*&#x27;))
+   read  .env            -&gt; ask    (rule (&#x27;read&#x27;, &#x27;*.env&#x27;))
+   read  .env.example    -&gt; allow  (rule (&#x27;read&#x27;, &#x27;*&#x27;))
+   edit  src/app.ts      -&gt; deny   (rule (&#x27;*&#x27;, &#x27;*&#x27;))
+   edit  README.md       -&gt; deny   (rule (&#x27;*&#x27;, &#x27;*&#x27;))
+   shell rm -rf build    -&gt; deny   (rule (&#x27;shell&#x27;, &#x27;rm *&#x27;))
+   shell pytest          -&gt; allow  (rule (&#x27;shell&#x27;, &#x27;*&#x27;))
+-- one call touching three files (build): (&#x27;ask&#x27;, &quot;rule (&#x27;*&#x27;, &#x27;*&#x27;)&quot;)</code></pre>
+<p>Notice <code>edit src/app.ts</code> under Build: the rule says ask, the saved approval settles it to allow. <code>rm -rf build</code> is denied under both agents by a later rule, and no saved approval could change that. Under Explore, pytest is allowed because Explore allows shell; its prompt is what tells it to keep shell use read-only.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Rules as (action, resource, effect); last match wins; no match means ask.</li>
+<li>Saved approvals may settle asks only.</li>
+<li>Deny over ask over allow across resources.</li>
+<li>Tools ask precisely; missing configuration means deny.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/permission/policy.ts">sst/opencode: permission/policy.ts</a>, commit 87b75a22 (8 December 2026).</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/plugin/agent.ts">sst/opencode: plugin/agent.ts</a> and <code>plan.ts</code>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/tools.md">sst/opencode: specs/v2/tools.md</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/tool/plugin/edit.ts">sst/opencode: tool/plugin/edit.ts</a>, commit 87b75a22.</li>
+</ol>

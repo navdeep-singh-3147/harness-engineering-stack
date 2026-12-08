@@ -1,0 +1,159 @@
+<header class="ph"><div class="eb">Pi · Providers</div><h1>Pi: providers (pi-ai)</h1>
+<p class="lead"><code>pi-ai</code> is the layer that lets one Pi session talk to Anthropic, OpenAI, Google, Bedrock and dozens of other providers, and switch between them mid-conversation. This page covers the API implementations versus provider factories, the streaming event contract, stop reasons, how a transcript is transformed when it moves to a different model, how system-message patches are delivered per provider, aborts and continuation, and the test provider. From <code>packages/ai/README.md</code> and <code>src/</code> at commit 64dec65.</p>
+<div class="meta"><span>Runnable: pi_ai_model.py</span></div></header>
+
+<p>Every harness needs a model adapter; most treat it as plumbing. In Pi it is a package with a 14,000-word README<span class="cite" data-r="1"></span>, because the adapter is where cross-provider correctness lives: thinking blocks that only one model can read, tool-call arguments that stream as partial JSON, prompt caches that break if the tool list moves, and providers that disagree about almost everything.</p>
+<blockquote><ol>
+<li><b>APIs and providers</b>: the two-level structure</li>
+<li><b>The streaming contract</b> and stop reasons</li>
+<li><b>Cross-provider handoff</b>: what survives a model switch</li>
+<li><b>System messages and tool changes per provider</b></li>
+<li><b>Aborts, continuation, and the faux provider</b></li>
+<li><b>A runnable model</b>, and what to copy</li>
+</ol></blockquote>
+
+<h2>APIs and providers</h2>
+<p>pi-ai separates two things most adapters merge. An <b>API implementation</b> (<code>src/api/</code>) speaks one wire protocol: Anthropic Messages, OpenAI Chat Completions, OpenAI Responses (plus Azure and Codex variants), Google Generative AI and Vertex, Bedrock Converse, Mistral, and others. A <b>provider factory</b> (<code>src/providers/</code>) describes one company or gateway: its base URL, authentication, model catalog and compatibility settings, and which API it speaks<span class="cite" data-r="2"></span>. Many providers share one API; OpenRouter, Groq, Together, Fireworks and others mostly speak OpenAI-compatible completions. At this commit there are about forty provider factories with generated model catalogs<span class="cite" data-r="2"></span>.</p>
+<p>The README's "adding a provider" checklist shows the layering: core types, an API implementation only if the wire protocol is new, a model catalog, a provider factory, tests, coding-agent integration, documentation<span class="cite" data-r="1"></span>. Per-model <b>compatibility settings</b> carry the quirks (whether a model accepts system messages mid-conversation, supports native tool additions, rejects certain parameter names) so that behaviour is decided by data, not by <code>if provider == ...</code> branches.</p>
+
+<h2>The streaming contract</h2>
+<p>A successful generation is <code>start → updates* → done</code>; a failure after start is <code>start → updates* → error</code>; a setup failure is a lone <code>error</code><span class="cite" data-r="1"></span>. The update events are <code>text_start/_delta/_end</code>, <code>thinking_start/_delta/_end</code> and <code>toolcall_start/_delta/_end</code>, each carrying a <code>contentIndex</code>. Two warnings in the README prevent real bugs<span class="cite" data-r="1"></span>:</p>
+<ul>
+<li><b>Events for different blocks interleave.</b> A provider may send text, thinking and tool-call deltas in one upstream chunk, so you can see <code>text_start, text_delta, toolcall_start, text_delta, toolcall_delta</code>. Route every event by <code>contentIndex</code>; never assume a block's events are contiguous.</li>
+<li><b>The <code>partial</code> message is live, not a snapshot.</b> Providers mutate the same message object as generation advances, including while older events wait in the queue. Read it when handling an event; do not store it as history.</li>
+</ul>
+<p>A completed tool call at <code>toolcall_end</code> is "complete, but not schema-validated"<span class="cite" data-r="1"></span>; validation is the agent loop's job, which is why the loop validates arguments before every call and refuses to run calls from a truncated reply (see <a href="#pi-loop">Agent loop</a>).</p>
+<h3>Stop reasons</h3>
+<table class="stack"><thead><tr><th>Stop reason</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>stop</code></td><td>The model's final message for this turn</td></tr>
+<tr><td><code>toolUse</code></td><td>The model called tools and expects results</td></tr>
+<tr><td><code>length</code></td><td>Output hit the token limit</td></tr>
+<tr><td><code>error</code></td><td>Generation failed</td></tr>
+<tr><td><code>aborted</code></td><td>Cancelled through the abort signal</td></tr>
+<tr><td><code>pending</code></td><td>Only on partial messages, when not yet known</td></tr>
+</tbody></table>
+<p>From the README<span class="cite" data-r="1"></span>. Normalizing every provider's finish reasons into these six is what lets the loop, compaction and retry logic be provider-independent.</p>
+
+<h2>Cross-provider handoff</h2>
+<p>Pi can switch models mid-conversation, and the README states exactly what happens to the transcript when it does<span class="cite" data-r="1"></span>:</p>
+<ul>
+<li>User and tool-result messages pass through unchanged.</li>
+<li>Assistant messages from the <b>same provider, API and model</b> are kept as they are, thinking blocks included.</li>
+<li>Assistant messages from a <b>different</b> model keep their text and tool calls but <b>lose their thinking blocks</b>, because signatures and encrypted reasoning only work with the model that produced them, and readable thinking sent as plain text makes the new model treat it as part of the reply.</li>
+</ul>
+<p>This is a change from the launch post, which described converting another model's thinking into tagged text as a best-effort approach<span class="cite" data-r="3"></span>. The reasoning given for dropping it is worth remembering for your own harness: replaying one model's reasoning to another does not transfer the reasoning, it confuses the reader about what was said. Aborted messages with partial content are also accepted by every provider, so a cancelled reply can stay in the history and be continued<span class="cite" data-r="1"></span>.</p>
+
+<h2>System messages and tool changes per provider</h2>
+<p>The <a href="#pi-prompt">System prompt and context</a> page describes Pi's prompt as a log of system-message patches. pi-ai is where those patches meet real APIs, and the README documents each strategy<span class="cite" data-r="1"></span>:</p>
+<table class="stack"><thead><tr><th>Model capability</th><th>How changes are sent</th><th>Cache effect</th></tr></thead><tbody>
+<tr><td>Accepts system messages mid-conversation</td><td>Each later system message in place, section changes framed by name</td><td>Prefix intact</td></tr>
+<tr><td>Does not</td><td>Replayed prompt and current tools collapsed into one leading system message; later system messages dropped</td><td>Rebuild on change</td></tr>
+<tr><td>Anthropic with native mid-conversation tool changes</td><td>Top-level tool list holds the initial tools plus a stable deferred placeholder and never changes; additions and removals are sent as inline blocks</td><td>Tool changes do not invalidate the cache</td></tr>
+<tr><td>OpenAI Responses with additional tools</td><td>Every tool declared in <code>additional_tools</code> items at its message, like Codex; removals announced as text</td><td>Prefix intact</td></tr>
+<tr><td>Everything else</td><td>Current tool list at the top level</td><td>Rebuild on change</td></tr>
+</tbody></table>
+<p>The table is a compact lesson in why caching is a provider-specific engineering problem (see <a href="#caching">Caching</a>): the same logical change, "a tool was added", has five different wire encodings, and only some of them keep the cached prefix.</p>
+
+<h2>Aborts, continuation, and the faux provider</h2>
+<p>Aborting a request yields an assistant message with stop reason <code>aborted</code> and whatever content had streamed. The README shows the pattern: add the partial reply to the context, add "Please continue", and call again<span class="cite" data-r="1"></span>. Errors during setup surface as an <code>error</code> event, not an exception, except that direct calls with missing authentication throw synchronously<span class="cite" data-r="1"></span>.</p>
+<p>For tests, a <b>faux provider</b> returns scripted responses through the same streaming contract<span class="cite" data-r="1"></span>, which is how the loop, compaction and tool logic can be tested without network calls. <code>mini_agent.py</code>'s <code>FakeModel</code> on the <a href="#agent-loop">Agent loop</a> page is the same idea.</p>
+
+<h2>A runnable model</h2>
+<p><code>pi_ai_model.py</code> models the three behaviours most likely to bite you: interleaved stream events, thinking blocks across a model switch, and system-message delivery with and without mid-conversation support.</p>
+<pre data-lang="python" data-file="pi_ai_model.py"><code>&quot;&quot;&quot;Three pi-ai behaviours, modelled in Python from packages/ai/README.md.
+
+1. Stream reassembly: events for different content blocks may interleave
+   (text_delta, toolcall_delta, text_delta ...); consumers must route every
+   delta by contentIndex, never assume a block&#x27;s events are contiguous.
+2. Cross-provider handoff: when a transcript is sent to a different model,
+   user and tool-result messages pass unchanged, assistant text and tool calls
+   are kept, and thinking blocks from another model are DROPPED (signatures and
+   encrypted reasoning only work with the model that produced them).
+3. System messages: models that accept system messages mid-conversation get
+   each later one in place (cache-friendly); others get the replayed prompt
+   collapsed into one leading system message.
+Run: python pi_ai_model.py
+&quot;&quot;&quot;
+import json
+
+def reassemble(events):
+    blocks = {}
+    for ev in events:
+        i = ev[&quot;contentIndex&quot;]
+        if ev[&quot;type&quot;].endswith(&quot;_start&quot;):
+            blocks[i] = {&quot;type&quot;: ev[&quot;type&quot;].split(&quot;_&quot;)[0], &quot;text&quot;: &quot;&quot;}
+        elif ev[&quot;type&quot;].endswith(&quot;_delta&quot;):
+            blocks[i][&quot;text&quot;] += ev[&quot;delta&quot;]
+    return [blocks[i] for i in sorted(blocks)]
+
+def handoff(messages, target):
+    out = []
+    for m in messages:
+        if m[&quot;role&quot;] != &quot;assistant&quot;:
+            out.append(m); continue
+        same = (m[&quot;provider&quot;], m[&quot;model&quot;]) == target
+        content = [b for b in m[&quot;content&quot;] if same or b[&quot;type&quot;] != &quot;thinking&quot;]
+        out.append({**m, &quot;content&quot;: content})
+    return out
+
+def prepare_system(messages, supports_mid_convo):
+    if supports_mid_convo:
+        return messages
+    state, rest = {}, []
+    for m in messages:
+        if m[&quot;role&quot;] == &quot;system&quot;:
+            for k, v in m[&quot;sections&quot;].items():
+                if v is None: state.pop(k, None)
+                else: state[k] = v
+        else:
+            rest.append(m)
+    return [{&quot;role&quot;: &quot;system&quot;, &quot;sections&quot;: state}] + rest
+
+if __name__ == &quot;__main__&quot;:
+    events = [{&quot;type&quot;: &quot;text_start&quot;, &quot;contentIndex&quot;: 0}, {&quot;type&quot;: &quot;text_delta&quot;, &quot;contentIndex&quot;: 0, &quot;delta&quot;: &quot;Running &quot;},
+              {&quot;type&quot;: &quot;toolcall_start&quot;, &quot;contentIndex&quot;: 1}, {&quot;type&quot;: &quot;text_delta&quot;, &quot;contentIndex&quot;: 0, &quot;delta&quot;: &quot;the tests.&quot;},
+              {&quot;type&quot;: &quot;toolcall_delta&quot;, &quot;contentIndex&quot;: 1, &quot;delta&quot;: &#x27;{&quot;command&quot;:&#x27;},
+              {&quot;type&quot;: &quot;toolcall_delta&quot;, &quot;contentIndex&quot;: 1, &quot;delta&quot;: &#x27;&quot;pytest -q&quot;}&#x27;}]
+    print(&quot;1. interleaved stream reassembled by contentIndex:&quot;)
+    for b in reassemble(events): print(&quot;   &quot;, b)
+
+    convo = [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;What is 25 * 18?&quot;},
+             {&quot;role&quot;: &quot;assistant&quot;, &quot;provider&quot;: &quot;anthropic&quot;, &quot;model&quot;: &quot;claude-sonnet&quot;,
+              &quot;content&quot;: [{&quot;type&quot;: &quot;thinking&quot;, &quot;text&quot;: &quot;25*18 = 450 (signed)&quot;}, {&quot;type&quot;: &quot;text&quot;, &quot;text&quot;: &quot;450&quot;}]},
+             {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;Is that correct?&quot;}]
+    for target in [(&quot;anthropic&quot;, &quot;claude-sonnet&quot;), (&quot;openai&quot;, &quot;gpt-5-mini&quot;)]:
+        kept = [b[&quot;type&quot;] for b in handoff(convo, target)[1][&quot;content&quot;]]
+        print(f&quot;2. sent to {target[1]:&lt;14} assistant blocks kept: {kept}&quot;)
+
+    sysmsgs = [{&quot;role&quot;: &quot;system&quot;, &quot;sections&quot;: {&quot;rules&quot;: &quot;&lt;rules&gt;Be brief.&lt;/rules&gt;&quot;, &quot;skills&quot;: None}},
+               {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;hi&quot;},
+               {&quot;role&quot;: &quot;system&quot;, &quot;sections&quot;: {&quot;rules&quot;: &quot;&lt;rules&gt;Be thorough.&lt;/rules&gt;&quot;}},
+               {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;go on&quot;}]
+    for mid in (True, False):
+        r = prepare_system(sysmsgs, mid)
+        print(f&quot;3. mid-conversation system messages {&#x27;supported&#x27; if mid else &#x27;unsupported&#x27;}: &quot;
+              f&quot;{[m[&#x27;role&#x27;] for m in r]}  leading = {json.dumps(r[0][&#x27;sections&#x27;])}&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>1. interleaved stream reassembled by contentIndex:
+    {&#x27;type&#x27;: &#x27;text&#x27;, &#x27;text&#x27;: &#x27;Running the tests.&#x27;}
+    {&#x27;type&#x27;: &#x27;toolcall&#x27;, &#x27;text&#x27;: &#x27;{&quot;command&quot;:&quot;pytest -q&quot;}&#x27;}
+2. sent to claude-sonnet  assistant blocks kept: [&#x27;thinking&#x27;, &#x27;text&#x27;]
+2. sent to gpt-5-mini     assistant blocks kept: [&#x27;text&#x27;]
+3. mid-conversation system messages supported: [&#x27;system&#x27;, &#x27;user&#x27;, &#x27;system&#x27;, &#x27;user&#x27;]  leading = {&quot;rules&quot;: &quot;&lt;rules&gt;Be brief.&lt;/rules&gt;&quot;, &quot;skills&quot;: null}
+3. mid-conversation system messages unsupported: [&#x27;system&#x27;, &#x27;user&#x27;, &#x27;user&#x27;]  leading = {&quot;rules&quot;: &quot;&lt;rules&gt;Be thorough.&lt;/rules&gt;&quot;}</code></pre>
+
+<h2>Copy this</h2>
+<ul>
+<li>Separate wire protocols from providers; keep quirks in per-model compatibility data.</li>
+<li>Normalize stop reasons; route stream events by content index; treat partial messages as live.</li>
+<li>On a model switch, keep text and tool calls, drop the other model's thinking.</li>
+<li>Choose the cache-preserving encoding for prompt and tool changes per provider.</li>
+<li>Ship a scripted provider for tests.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/badlogic/pi-mono/blob/main/packages/ai/README.md">pi-mono: packages/ai/README.md</a>, commit 64dec65 (8 December 2026).</li>
+<li><a href="https://github.com/badlogic/pi-mono/tree/main/packages/ai/src">pi-mono: packages/ai/src</a> (<code>api/</code>, <code>providers/</code>), commit 64dec65.</li>
+<li>Zechner, M. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+</ol>

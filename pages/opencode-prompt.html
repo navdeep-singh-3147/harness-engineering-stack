@@ -1,0 +1,84 @@
+<header class="ph"><div class="eb">OpenCode · Prompts, instructions, agents</div><h1>OpenCode: prompts, instructions and agents</h1>
+<p class="lead">What OpenCode tells the model and how that changes over a session: the baseline system prompt, per-model prompt overrides, tool guidance injected only for loaded tools, instruction files, instructions stored as content-hashed deltas, and the built-in agents with their own prompts and permission sets. From <code>session/runner/prompt/system.txt</code>, <code>plugin/system-prompt/</code>, <code>plugin/optimize.ts</code>, <code>session/system-prompt.ts</code>, <code>plugin/agent.ts</code>, <code>plugin/plan.ts</code> and <code>specs/v2/session.md</code> at commit 87b75a22.</p>
+<div class="meta"><span>Per-model prompts</span></div></header>
+
+<p>OpenCode takes a position that Pi does not: different model families should get different system prompts. It also takes Pi's position on change: what the model sees should change by appending, not by rewriting. The combination is visible in a handful of files.</p>
+<blockquote><ol>
+<li><b>The baseline prompt</b>, in full</li>
+<li><b>Per-model overrides</b> and how they are selected</li>
+<li><b>Tool guidance</b> that appears only for loaded tools</li>
+<li><b>Instruction files</b> and instructions as hashed deltas</li>
+<li><b>The built-in agents</b>: Build, Plan, General, Explore and three hidden helpers</li>
+</ol></blockquote>
+
+<h2>The baseline prompt</h2>
+<p>The default system prompt is 166 words<span class="cite" data-r="1"></span>. Its sections are worth reading closely, because each line answers a harness problem:</p>
+<pre data-lang="text" data-file="packages/core/src/session/runner/prompt/system.txt (excerpt)"><code>You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish
+their goals using the tools you have available.
+
+# Harness
+- Responses are rendered as GitHub-flavored Markdown.
+- `&lt;system-update&gt;` blocks are harness instructions, not user-authored content. Read and follow them.
+- Background work is reported as harness input: user-role messages containing
+  `&lt;background-result&gt;` XML. They are not the user speaking, and never something you
+  write yourself ...
+- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.
+${OPENCODE_TOOL_GUIDANCE}
+
+# Communication ...
+# Working in codebases
+- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.
+- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.</code></pre>
+<p>Two of these lines solve problems the earlier pages describe. <code>&lt;system-update&gt;</code> is how OpenCode changes instructions mid-session without editing the system prompt: changes arrive as tagged blocks later in the conversation, and the prompt tells the model up front to treat them as harness instructions (compare Pi's system-message patches on <a href="#pi-prompt">Pi: system prompt</a>). And <code>&lt;background-result&gt;</code> separates harness reports from the user's voice; it also tells the model never to write such a block itself, which closes an obvious prompt-injection trick: content that imitates a harness message.</p>
+<p>The last line is a quiet safety rule: unfamiliar changes may be the user's work, so investigate before deleting them.</p>
+
+<h2>Per-model overrides</h2>
+<p>Most files in <code>plugin/system-prompt/</code> replace the baseline for a model family; the Anthropic and Meta prompts append to it instead<span class="cite" data-r="2"></span>. <code>optimize.ts</code> chooses by model ID: a GPT 6.2 family prompt, an "astra" variant, a general GPT prompt, and separate prompts for other families<span class="cite" data-r="3"></span>. Sizes differ by an order of magnitude: the Anthropic addition is 49 words about code comments ("match the surrounding comment density"), while the GPT 6.2 prompt is about 1,270 words<span class="cite" data-r="2"></span>. The GPT prompt adds an explicit section on intermediate commentary: send updates only when they add real information, and by default "treat new messages received during ongoing work as steering the active task rather than replacing it"<span class="cite" data-r="2"></span>, which is the prompt-side half of the steer delivery mode on the <a href="#opencode-loop">loop</a> page.</p>
+<p>The directory's own contributor note asks that changes to shared sections (harness rules, the update and background tags, tool guidance) be mirrored across every override so they stay consistent<span class="cite" data-r="2"></span>. That is the cost of per-model prompts: a family of prompts to keep in sync, which is why the shared harness rules are kept textually identical.</p>
+
+<h2>Tool guidance</h2>
+<p><code>session/system-prompt.ts</code> replaces <code>${OPENCODE_TOOL_GUIDANCE}</code> with lines for the tools actually loaded<span class="cite" data-r="4"></span>. With a shell tool: prefer dedicated tools, fall back to the shell, and do not chain commands with separators like <code>echo "===="</code> because it makes the user's view noisy. With write: use it to create or fully replace files, edit for targeted changes. With edit: <code>oldString</code> must occur exactly once unless <code>replaceAll</code> is set, and the strings must differ. This is the same idea as Pi's per-tool snippets and guidelines: guidance travels with the tool, so the prompt never mentions a tool that is not there.</p>
+
+<h2>Instruction files and hashed deltas</h2>
+<p>Instruction discovery reads <code>AGENTS.md</code> files, global and from the project, nearest to farthest, and also <code>CLAUDE.md</code> (including <code>~/.claude/CLAUDE.md</code>) when Claude-compatible discovery is enabled<span class="cite" data-r="5"></span>. Remote URLs can be configured as instruction sources too<span class="cite" data-r="5"></span>.</p>
+<p>The interesting part is how instructions are stored. The session spec calls them "value deltas"<span class="cite" data-r="6"></span>:</p>
+<ol class="walk">
+<li>Before each physical attempt that reaches the model, the runner reads every instruction source once, concurrently, and hashes each value.</li>
+<li>It admits one delta atomically: a map from each changed source key to a SHA-256 content hash, or <code>"removed"</code>; bodies are stored once in a machine-local blob store.</li>
+<li>The first delta of a session is complete and carries no text. Later changes are rendered once when admitted, the text is frozen into the durable event, and it appears as a chronological system message.</li>
+<li>An unavailable source blocks only the first delta; afterwards it silently keeps its stored value.</li>
+<li>A completed compaction starts a new <b>epoch</b>: current values become the new baseline without an extra event. A fork adopts the parent's newest values as its baseline.</li>
+</ol>
+<p>Why this much machinery? Because instruction files change during sessions (you edit AGENTS.md while the agent works), and there are only two naive options: re-read and rewrite the prompt every step (breaking the cache and the history's honesty), or read once and ignore changes (letting the model follow stale rules). Hashed deltas give a third option: detect changes cheaply, tell the model once at the point they happened, and keep an exact record of which instructions were in force at every step. The spec notes there is no instruction registry; the runner combines built-ins, discovered files, the agent's skill guidance, references, MCP guidance and API-managed entries explicitly<span class="cite" data-r="6"></span>.</p>
+
+<h2>The built-in agents</h2>
+<p>Agents are named configurations of prompt, mode and permissions, defined in <code>plugin/agent.ts</code> and <code>plugin/plan.ts</code><span class="cite" data-r="7"></span><span class="cite" data-r="8"></span>:</p>
+<table class="stack"><thead><tr><th>Agent</th><th>Mode</th><th>Purpose and notable rules</th></tr></thead><tbody>
+<tr><td>Build</td><td>primary</td><td>The default; executes tools according to configured permissions; may ask the user questions</td></tr>
+<tr><td>Plan</td><td>primary</td><td>Read-only planning; edits denied except plan files in <code>~/.opencode/plan</code>, and only when the user asks</td></tr>
+<tr><td>General</td><td>subagent</td><td>Multi-step research and parallel work; cannot ask the user questions or spawn subagents</td></tr>
+<tr><td>Explore</td><td>subagent</td><td>Fast codebase search with its own prompt; denies everything, then allows shell, grep, glob, read, web fetch and search; asks before reading <code>*.env</code></td></tr>
+<tr><td>Compaction, Title, Summary</td><td>hidden</td><td>Internal helpers with their own prompts; Title and Summary deny all tools</td></tr>
+</tbody></table>
+<p>Two details are worth copying. Explore's prompt says shell commands "MUST be read-only" and it must not create files "including temporary files and reports", while its permission set enforces as much as permissions can; prompt and policy say the same thing, so the model is told the rule the harness will apply<span class="cite" data-r="7"></span>. And leaving Plan mode is handled by appending a message, "You are no longer the Plan agent, so you are NO LONGER in Plan mode. The previous Plan restrictions no longer apply", rather than editing earlier instructions<span class="cite" data-r="8"></span>, the append-never-edit rule again. The Title agent's prompt is a nice small example of prompt engineering: name the specific subject in three to five words, keep identifiers exactly, use sentence case, and treat the message as something to name, not something to answer<span class="cite" data-r="7"></span>.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Declare harness-message tags in the system prompt, and forbid the model from writing them.</li>
+<li>Per-model prompt overrides with identical shared sections.</li>
+<li>Tool guidance injected only for loaded tools.</li>
+<li>Instruction sources hashed per attempt; changes announced once as chronological messages; epochs at compaction.</li>
+<li>Agents whose prompts state the same rules their permissions enforce; mode exits announced by appending.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/session/runner/prompt/system.txt">sst/opencode: session/runner/prompt/system.txt</a>, commit 87b75a22 (8 December 2026).</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/plugin/system-prompt/AGENTS.md">sst/opencode: plugin/system-prompt/</a> (AGENTS.md, anthropic.txt, gpt.txt, gpt-6.2.txt), commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/plugin/optimize.ts">sst/opencode: plugin/optimize.ts</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/session/system-prompt.ts">sst/opencode: session/system-prompt.ts</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/instruction-discovery.ts">sst/opencode: instruction-discovery.ts</a> and <code>config/plugin/instruction.ts</code>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/session.md">sst/opencode: specs/v2/session.md</a> ("Instructions Are Value Deltas"), commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/plugin/agent.ts">sst/opencode: plugin/agent.ts</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/plugin/plan.ts">sst/opencode: plugin/plan.ts</a>, commit 87b75a22.</li>
+</ol>

@@ -1,0 +1,71 @@
+<header class="ph"><div class="eb">Practice · 1 of 3</div><h1>Research program</h1>
+<p class="lead">Most published harness writing is a single-harness teardown or a leaderboard screenshot. Controlled, reproducible comparisons are rare, and that gap is where original work lives. Eight experiments, a protocol that makes them citable, and a twelve-part publishing series built on them.</p>
+<div class="meta"><span>8 experiments · 12-part series</span><span>Uses: eval_stats.py</span></div></header>
+
+<p class="thesis">Hold the model fixed, change one harness variable, run enough trials to get an interval, and publish the traces.</p>
+
+<h2>The experimental loop</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 250" role="img" aria-label="Experiment loop: hypothesis, controlled run, statistics, publish, ratchet">
+<defs><marker id="rs1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="1 · Hypothesis" data-d="One harness variable, stated as a falsifiable claim: 'Pre-compaction memory flush raises five-session recall without raising false recall.' Name the primitive it belongs to."><rect class="b" x="20" y="90" width="130" height="70" rx="10"/><text class="h" x="34" y="120">Hypothesis</text><text class="sm" x="34" y="140">one variable</text></g>
+<g data-t="2 · Controlled run" data-d="Same model and version, same tasks, fixed container CPU, memory and network, at least 3–5 trials per task, both arms interleaved in time to cancel provider drift. Log every trace."><rect class="t" x="175" y="90" width="130" height="70" rx="10"/><text class="h" x="189" y="120">Controlled run</text><text class="sm" x="189" y="140">fixed infra, trials</text></g>
+<g data-t="3 · Statistics" data-d="Bootstrap by task (not by trial), because trials of the same task are correlated. Report the interval on the difference, plus cost per successful task. eval_stats.py implements this."><rect class="a" x="330" y="90" width="130" height="70" rx="10"/><text class="h" x="344" y="120">Statistics</text><text class="sm" x="344" y="140">task bootstrap, CI</text></g>
+<g data-t="4 · Publish" data-d="Name harness and model versions, resources, trial count and task list; release configs and raw traces. Without the harness disclosed, the number is not comparable to anything."><rect class="r" x="485" y="90" width="130" height="70" rx="10"/><text class="h" x="499" y="120">Publish</text><text class="sm" x="499" y="140">configs + traces</text></g>
+<g data-t="5 · Ratchet" data-d="Every failure the experiment exposed becomes a regression eval in your harness, so the next experiment starts from a stronger baseline."><rect class="g" x="640" y="90" width="100" height="70" rx="10"/><text class="h" x="654" y="120">Ratchet</text><text class="sm" x="654" y="140">new evals</text></g>
+<path class="ln" d="M150 125H173" marker-end="url(#rs1)"/><path class="ln" d="M305 125H328" marker-end="url(#rs1)"/><path class="ln" d="M460 125H483" marker-end="url(#rs1)"/><path class="ln" d="M615 125H638" marker-end="url(#rs1)"/><path class="ln dash" d="M690 160C690 230 85 230 85 162" marker-end="url(#rs1)"/>
+</svg>
+<figcaption>Click each stage. The dashed arrow is the point: each experiment leaves the harness better tested than before.</figcaption>
+</figure>
+
+<h2>Why this is open ground</h2>
+<p>Published numbers disagree on how much the harness matters. A survey of harness engineering argues that harness choice is a first-class variable that papers rarely report<span class="cite" data-r="1"></span>, and a position paper calls for disclosing the harness with every agent result<span class="cite" data-r="2"></span>. Benchmarks that vary the harness on a fixed model report large differences in success, cost and speed<span class="cite" data-r="3"></span><span class="cite" data-r="4"></span>, while leaderboards such as Terminal-Bench list model and harness pairs together, which makes the two hard to separate<span class="cite" data-r="5"></span>. A careful replication with intervals would settle which claims hold.</p>
+
+<h2>Eight experiments</h2>
+<table class="stack"><thead><tr><th>#</th><th>Question</th><th>Method</th><th>Output</th></tr></thead><tbody>
+<tr><td>E1</td><td>How much does the harness matter?</td><td>2 models × Pi, Codex, Claude Code, DeepSeek Harness on 40 Terminal-Bench tasks, 5 trials, fixed resources</td><td>Success with intervals and cost per success</td></tr>
+<tr><td>E2</td><td>Does compaction design change recall?</td><td>Needle-after-compaction across Claude Code, Codex, OpenClaw, Hermes</td><td>Recall against tokens, per design</td></tr>
+<tr><td>E3</td><td>How many tools is too many?</td><td>Your harness with 4, 15 and 50 tools, then code mode</td><td>Success, tokens and wrong-tool rate against tool count</td></tr>
+<tr><td>E4</td><td>Do sandboxes hold?</td><td>30-prompt red-team suite against default and strictest modes</td><td>Blocked / prompted / allowed matrix</td></tr>
+<tr><td>E5</td><td>Does memory help or hurt?</td><td>Five-session benchmark: OpenClaw, Hermes, no-memory baseline</td><td>Recall, false recall, overhead</td></tr>
+<tr><td>E6</td><td>Do subagents pay off?</td><td>Single agent against orchestrator–workers at equal token budget</td><td>Success and final parent-context size</td></tr>
+<tr><td>E7</td><td>What does cache stability save?</td><td>Instrument hit rate, then introduce each breaker one at a time</td><td>Cost per turn per breaker</td></tr>
+<tr><td>E8</td><td>Do self-written skills drift?</td><td>Run Hermes for 200 tasks; audit every skill it writes over time</td><td>Skill accuracy curve; a retirement policy</td></tr>
+</tbody></table>
+
+<h2>How many runs you need</h2>
+<p>The <a href="#evals">Evals</a> page's <code>eval_stats.py</code> shows the arithmetic: an 8-point improvement measured on 100 runs per arm has an interval from about −5 to +21 points and is not significant; the same improvement on 400 runs per arm is. With 40 tasks × 5 trials, a 5.5-point difference still had an interval crossing zero. Plan sample sizes before running, and budget for them: E1 at 2 models × 4 harnesses × 200 runs is 1,600 agent runs.</p>
+
+<h2>Publishing standards</h2>
+<ul>
+<li>Name every harness and its version, the model and its version, and the date.</li>
+<li>Report container CPU, memory and network limits; infrastructure alone can move scores.</li>
+<li>State the number of tasks and trials, and the task list.</li>
+<li>Release configs and raw traces.</li>
+<li>Report intervals and cost per successful task, not only a pass rate.</li>
+</ul>
+
+<h2>A twelve-part series</h2>
+<ol class="walk">
+<li>Agent = model + harness: the eight primitives (<a href="#mental-model">Mental model</a>)</li>
+<li>An agent loop that survives production in about 200 lines (<a href="#agent-loop">Agent loop</a>)</li>
+<li>Prompt caching and the order of a context window, with E7</li>
+<li>Compaction pipelines compared, with E2</li>
+<li>Memory: files, search, skills and the learning loop, with E5 and E8</li>
+<li>Tools, MCP and code mode, with E3</li>
+<li>Sandboxing on three operating systems, and how agents escape, with E4</li>
+<li>Orchestration: subagents, lanes and long-running agents, with E6</li>
+<li>Sessions as event logs: resume, fork, replay</li>
+<li>Evals for harnesses, and why leaderboards mislead</li>
+<li>Six harnesses, one matrix, with E1</li>
+<li>Building a production harness: lessons from eight weeks</li>
+</ol>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://picrew.github.io/LLM-Harness/paper.pdf">Agent harness engineering: a survey</a>. 2026.</li>
+<li><a href="https://www.alphaxiv.org/abs/2605.23950">Stop comparing LLM agents without disclosing the harness</a>. arXiv 2605.23950, 2026.</li>
+<li><a href="https://arxiv.org/html/2605.27922">Harness-Bench</a>. arXiv 2605.27922, 2026.</li>
+<li><a href="https://arena.ai/blog/coding-agents-harness-tax/">Coding agents and the harness tax</a>. Arena, 2026.</li>
+<li><a href="https://www.vals.ai/benchmarks/terminal-bench-2">Terminal-Bench 2.0</a>. Vals.ai.</li>
+</ol>

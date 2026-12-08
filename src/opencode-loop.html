@@ -1,0 +1,90 @@
+<header class="ph"><div class="eb">OpenCode · Admission and the step loop</div><h1>OpenCode: admission and the step loop</h1>
+<p class="lead">How a prompt becomes model work in OpenCode's V2 core: the durable inbox, the two delivery modes, the rule that every step reloads history, step allowances and the max-steps prompt, write-ahead execution claims and startup recovery, and the retry schedules. From <code>specs/v2/session.md</code>, the root <code>AGENTS.md</code> "Session Core" rules and <code>packages/core/src/session/runner/</code> at commit 87b75a22.</p>
+<div class="meta"><span>Runnable: oc_inbox.py</span></div></header>
+
+<p>Most harnesses (including Pi and <code>mini_agent.py</code> in these docs) run an in-memory loop: append the reply, run tools, append results, call again. OpenCode's V2 core deliberately does not. Its contributor guide states the rule in one line: "Each step is one explicit <code>llm.stream</code> call that continues from reloaded history. Do not add an in-memory tool loop."<span class="cite" data-r="2"></span> Everything on this page follows from taking durability that seriously.</p>
+<blockquote><ol>
+<li><b>Admission precedes execution</b>: the inbox</li>
+<li><b>Delivery</b>: steer and queue, and control items</li>
+<li><b>Steps</b>: reload, one call, durable tool calls</li>
+<li><b>Step allowances</b> and the max-steps prompt</li>
+<li><b>Execution ownership</b>, claims and recovery</li>
+<li><b>Retry</b>: what is retried and how long</li>
+<li><b>A runnable model</b></li>
+</ol></blockquote>
+
+<h2>Admission precedes execution</h2>
+<p><code>Session.prompt(...)</code> does not start the agent. It publishes one durable fact, <code>session.inbox.enqueued</code>, whose projection inserts one row into <code>session_inbox</code>, and only then schedules an advisory wake<span class="cite" data-r="1"></span>. Until delivery, the item is outside the model-visible history. Delivery publishes <code>session.inbox.delivered</code>, whose projection consumes the inbox row and inserts the visible message in the same transaction<span class="cite" data-r="1"></span>.</p>
+<p>Three consequences:</p>
+<ul>
+<li><b>Idempotency.</b> Reusing an inbox item ID with the same session and type is idempotent: the first admission wins and the retried payload is ignored, whether the item is still pending or already delivered. A client that times out and retries cannot create a duplicate prompt<span class="cite" data-r="1"></span>.</li>
+<li><b>Admit without running.</b> <code>resume: false</code> records input without scheduling execution; the wake is advisory, not part of durability<span class="cite" data-r="1"></span>.</li>
+<li><b>Pending input is editable.</b> Items can be cancelled or changed between queueing and delivery<span class="cite" data-r="2"></span>.</li>
+</ul>
+
+<h2>Delivery: steer and queue</h2>
+<p>Every inbox item has a delivery mode<span class="cite" data-r="1"></span>:</p>
+<table class="stack"><thead><tr><th>Mode</th><th>When it is delivered</th></tr></thead><tbody>
+<tr><td><code>steer</code> (default)</td><td>At the next safe step boundary, in enqueue order</td></tr>
+<tr><td><code>queue</code></td><td>Only at an idle boundary, one item at a time; steers that arrived meanwhile still take priority; the runner re-evaluates continuation before the next queued item</td></tr>
+</tbody></table>
+<p>Manual compaction and moving a session use the same inbox as <b>control items</b>, and a control item is a delivery boundary: later steers do not cross it<span class="cite" data-r="1"></span>. The ordering guarantees are simple to state and easy to test, which is the point. Compare Pi's two in-memory queues (<a href="#pi-loop">Pi: agent loop</a>): the semantics are close, but OpenCode's survive a crash.</p>
+
+<h2>Steps</h2>
+<p>Before each step, the runner reloads session history, resolves the selected agent and model, prepares instructions and materializes tools<span class="cite" data-r="1"></span>. Then one logical model call. The specs are strict about vocabulary: "One step is one logical LLM call"; "turn" is reserved for the future unit covering all steps from prompt promotion until the session would go idle<span class="cite" data-r="2"></span>.</p>
+<p>One step can still make several <b>physical attempts</b>: a generic retry, a rejected continuation state, an incomplete stream, or an overflow-triggered compaction can each make another attempt without delivering input again<span class="cite" data-r="1"></span>. Tool calls follow two rules: each complete local tool call is <b>durable before its side effects begin</b>, and local calls start eagerly and may run concurrently, but terminal outcomes are published one at a time; every call reaches a durable success or failure before the step publishes its single terminal event<span class="cite" data-r="1"></span>. After a tool outcome, continuation reloads projected history and starts a new step<span class="cite" data-r="1"></span>.</p>
+<p>Why pay the cost of reloading? Because then the database, not process memory, is the only source of truth for what the model sees. A crash, a second process, or a client reconnecting all see exactly the history the next step will use.</p>
+
+<h2>Step allowances</h2>
+<p>Each agent has a step allowance. Promoting new user input resets it, and a batch of steers resets it once<span class="cite" data-r="1"></span>. When it runs out, the final step is made with tools disabled and a prompt from <code>max-steps.ts</code> that begins "CRITICAL - MAXIMUM STEPS REACHED" and requires a text-only reply: a statement that the limit was reached, a summary of what was done, remaining tasks, and recommendations<span class="cite" data-r="3"></span>. The tools spec adds a cache detail: the final step keeps the tool definitions in the request with tool choice set to none where the provider supports it, "so the cached prompt prefix survives"<span class="cite" data-r="4"></span>. Removing the tools would have been simpler and would have invalidated the cache at the most expensive moment of a long run.</p>
+
+<h2>Execution ownership, claims and recovery</h2>
+<p><code>SessionExecution</code> is process-global and keyed only by session ID. A coordinator enforces local ownership: explicit resumes join the active execution, repeated wakes coalesce into one follow-up drain, different sessions run concurrently, and interruption stops execution without deleting pending input<span class="cite" data-r="1"></span>.</p>
+<p>When a busy period starts, execution commits a <b>write-ahead claim</b>. Success, failure and user interruption release it; shutdown and unclean process death leave it. On startup, claimed sessions are resumed with a durable continuation instruction and bounded, counted recovery attempts<span class="cite" data-r="1"></span>. Before any further model work, <b>orphan reconciliation</b> fails tool calls still recorded as streaming or running from the earlier process, preserving their attribution and "never directly replays ambiguous side effects"<span class="cite" data-r="1"></span>.</p>
+<p>The specs are honest about limits: the claim "is a recovery marker, not clustered ownership, fencing, or an exactly-once guarantee", and recovery cannot prove whether an interrupted external operation already took effect<span class="cite" data-r="1"></span><span class="cite" data-r="2"></span>. That sentence belongs in the design document of every harness that resumes sessions.</p>
+
+<h2>Retry</h2>
+<p>The session spec describes generic retry as narrow: rate limits and provider-internal failures, transport failures that were unsent or have unknown delivery, and incomplete streams, with jittered exponential backoff that is lengthened when the provider asks for a longer delay<span class="cite" data-r="1"></span>. Before any durable output, a retry keeps the step number and assistant message ID and does not consume step allowance; an incomplete stream after durable output keeps the partial message, adds a synthetic continuation instruction and continues under a new message ID<span class="cite" data-r="1"></span>.</p>
+<p>The code's schedule is more generous than the spec's summary (which says the initial request plus at most four retries): <code>model-retry.ts</code> schedules up to 10 retries, starting at 2 seconds and doubling to a 10-second cap per gap, with jitter, "about 84s of waiting when every attempt fails"; a provider's retry-after hint is honoured up to 15 minutes; and an unreachable network (DNS or routing failure) gets its own schedule within a one-hour window with gaps of at most 30 seconds<span class="cite" data-r="5"></span>. Read the code, not the spec, for numbers. A content-filter finish is never retried: it fails the step, keeping any streamed content visible<span class="cite" data-r="1"></span>.</p>
+
+<h2>A runnable model</h2>
+<p><code>oc_inbox.py</code> models admission with idempotent IDs, steer and queue delivery, the step allowance reset, one model call per step on the stored history, and a write-ahead claim that survives a crash.</p>
+{{code:oc_inbox.py}}
+<pre data-lang="text" data-file="output"><code>admit p1 (steer)
+admit p1: duplicate id, first admission wins
+claim written (busy period starts)
+deliver at idle: [&#x27;p1&#x27;]
+step -&gt; tool: read auth.py
+admit p2 (steer)
+admit p3 (queue)
+step -&gt; tool: edit auth.py
+deliver at step: [&#x27;p2&#x27;]
+step -&gt; done
+deliver at idle: [&#x27;p3&#x27;]
+step -&gt; tool: pytest
+step -&gt; done
+claim released (idle)
+history: [(&#x27;user&#x27;, &#x27;fix the TTL bug&#x27;), (&#x27;assistant&#x27;, &#x27;tool: read auth.py&#x27;), (&#x27;assistant&#x27;, &#x27;tool: edit auth.py&#x27;), (&#x27;user&#x27;, &#x27;use milliseconds&#x27;), (&#x27;assistant&#x27;, &#x27;done&#x27;), (&#x27;user&#x27;, &#x27;then update the README&#x27;), (&#x27;assistant&#x27;, &#x27;tool: pytest&#x27;), (&#x27;assistant&#x27;, &#x27;done&#x27;)]
+
+-- crash and recovery --
+step -&gt; tool: step
+process dies; claim is NOT released | claim on disk: True -&gt; startup recovery resumes this session</code></pre>
+<p>The duplicate admission of <code>p1</code> is ignored. The steer <code>p2</code> arrives during a tool step and is delivered at the next step boundary; the queued <code>p3</code> waits until the agent would go idle. In the second run, the process dies mid-step and the claim stays on disk, which is what startup recovery looks for.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Record input durably before executing it; make admission idempotent by item ID.</li>
+<li>Two delivery modes with documented ordering; control items as boundaries.</li>
+<li>Rebuild each step from stored history; make tool calls durable before side effects.</li>
+<li>Keep tool definitions on the final step with tool choice none, to keep the cache.</li>
+<li>Write-ahead claims, orphan reconciliation, and an explicit statement of what recovery cannot guarantee.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/session.md">sst/opencode: specs/v2/session.md</a>, commit 87b75a22 (8 December 2026).</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/AGENTS.md">sst/opencode: AGENTS.md</a> ("Session Core"), commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/session/runner/max-steps.ts">sst/opencode: packages/core/src/session/runner/max-steps.ts</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/tools.md">sst/opencode: specs/v2/tools.md</a>, commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/model-retry.ts">sst/opencode: packages/core/src/model-retry.ts</a>, commit 87b75a22.</li>
+</ol>

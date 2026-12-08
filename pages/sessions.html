@@ -1,0 +1,385 @@
+<header class="ph"><div class="eb">Primitives · 10 of 11</div><h1>Sessions and durability</h1>
+<p class="lead">The session store decides whether you can resume after a crash, fork to try another approach, replay a bad run, run two users' conversations safely in parallel, or answer "what exactly did the model see when it deleted that file?". This page covers session identity and scope, the append-only event log, read-time projection, concurrency with writer claims and lanes, resume, fork and replay, side effects and idempotency, and how six harnesses store sessions.</p>
+<div class="meta"><span>Runnable: event_store.py, session_demo.py</span><span>2 interactive diagrams</span></div></header>
+
+<p>Most first harnesses keep the conversation as a Python list of messages, edit it in place when they compact, and pickle it to disk at the end of a turn. That works until the first crash mid-turn, the first user who sends two messages in a row, or the first incident review. A user reports that on Tuesday the agent deleted a migration file. You need to know what the model saw on the step where it decided to, which tools and permissions were active, and whether a compaction had just rewritten its history. With an edited list you cannot answer. With an append-only log of events you can, and you get resume, fork, replay, traces and evals from the same data.</p>
+<p>This page covers:</p>
+<blockquote><ol>
+<li><b>What a session is</b>: identity, scope and session keys</li>
+<li><b>Log, not array</b>: the event log as the source of truth</li>
+<li><b>A minimal event schema</b></li>
+<li><b>Read-time projection</b>: building what the model sees from the log</li>
+<li><b>Concurrency</b>: one writer per session, writer claims, lanes and queue modes</li>
+<li><b>Resume, fork and replay</b>, and crash recovery working</li>
+<li><b>Side effects</b>: idempotency and unknown outcomes</li>
+<li><b>Storage choices</b> and how six harnesses store sessions</li>
+</ol></blockquote>
+
+<h2>What a session is</h2>
+<p>A session is a durable, ordered record of one conversation between a user (or a schedule) and an agent: every turn, every step and every event in them. For a CLI harness the definition is easy: one terminal conversation is one session. For anything that talks to more than one person, the hard question is <b>which messages belong to the same session</b>.</p>
+<h3>Session keys encode scope</h3>
+<p>OpenClaw answers that question with structured session keys that begin with the agent, such as <code>agent:main:…</code>, and a configurable scope for direct messages<span class="cite" data-r="10"></span>. Its <code>session.dmScope</code> setting has four values: <code>main</code> (the default: all DMs share the agent's main session), <code>per-peer</code> (isolated by sender, across channels), <code>per-channel-peer</code> (isolated by channel and sender, which the docs recommend) and <code>per-account-channel-peer</code> (also isolated by account)<span class="cite" data-r="10"></span>. Groups have their own setting: by default each group, room or channel keeps its own session, and you can route them into the main session instead<span class="cite" data-r="10"></span>.</p>
+<p>The key's shape is a policy decision, not an implementation detail. A single shared session is convenient for one person (the agent remembers your WhatsApp conversation when you message on Telegram) and dangerous for many (anything one sender says is visible to the next).</p>
+<table class="stack"><thead><tr><th>Scope</th><th>Isolates by</th><th>Use when</th><th>Risk</th></tr></thead><tbody>
+<tr><td><code>main</code></td><td>Nothing: one session</td><td>A single-user personal assistant</td><td>Anything said anywhere is visible everywhere</td></tr>
+<tr><td><code>per-peer</code></td><td>Sender</td><td>One user, several channels</td><td>Two people sharing an account mix</td></tr>
+<tr><td><code>per-channel-peer</code></td><td>Channel and sender</td><td>Multi-user deployments (recommended)</td><td>Less continuity for one user across channels</td></tr>
+<tr><td><code>per-account-channel-peer</code></td><td>Account, channel and sender</td><td>Several bot accounts on one channel</td><td>Most fragmentation</td></tr>
+</tbody></table>
+<p>Scope also decides what memory may be loaded. Community analyses of OpenClaw describe its curated private memory file as loaded only in the main private session, never in group contexts<span class="cite" data-r="11"></span>; whatever your harness, a group chat is a different trust context from a private one and should not see private memory.</p>
+<p>Sessions also need an end. OpenClaw can start a fresh session daily at a configured local hour (default 4) or after a period of inactivity, whichever comes first; by default neither is on. Heartbeat and cron events do not count as activity, so a background schedule does not keep a session alive<span class="cite" data-r="10"></span>. Bounded sessions keep the log and the window small; long-term facts move to memory files instead (see <a href="#memory">Memory</a>).</p>
+
+<h2>Log, not array</h2>
+<p>DeepSeek Harness states the principle that serious harnesses have converged on: <b>model-visible means logged</b>. Anything sent to a model should be reconstructable from the event stream; resume, fork, replay, transcripts, telemetry and debugging all read it, and evaluators can inspect inputs, tool schemas, responses and stop conditions<span class="cite" data-r="1"></span>. It adds a caveat worth keeping: rebuilding history from the log is not a deterministic re-run of the model<span class="cite" data-r="2"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 250" role="img" aria-label="An append-only log is the source; messages, UI, traces and evals are views">
+<defs><marker id="se1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Event log" data-d="Append-only, typed events with monotonic sequence numbers. Never edited. Compaction, permission changes and model switches are events too, so a replay knows exactly what context existed at each step."><rect class="b" x="20" y="40" width="300" height="170" rx="12"/><text class="h" x="36" y="64">Event log (append-only)</text><text class="sm" x="36" y="90">#181 tool_call bash "pytest"</text><text class="sm" x="36" y="108">#182 policy allow (rule pytest*)</text><text class="sm" x="36" y="126">#183 tool_result ref://9c… (8k shown)</text><text class="sm" x="36" y="144">#184 compaction replaced 12–160</text><text class="sm" x="36" y="162">#185 permission_change acceptEdits</text><text class="sm" x="36" y="180">#186 assistant "Tests pass now…"</text></g>
+<g data-t="Messages for the next call" data-d="A view computed from the log on every step. The loop never keeps its own copy."><rect class="t" x="420" y="20" width="320" height="40" rx="8"/><text class="h" x="436" y="45">Messages for the next model call</text></g>
+<g data-t="UI transcript" data-d="The terminal or web view, including details the model never saw (diffs, timings)."><rect class="t" x="420" y="72" width="320" height="40" rx="8"/><text class="h" x="436" y="97">Terminal or web transcript</text></g>
+<g data-t="Traces and metrics" data-d="Cost, latency, cache hit rate and policy decisions per step, exported as spans."><rect class="t" x="420" y="124" width="320" height="40" rx="8"/><text class="h" x="436" y="149">Traces, cost, latency</text></g>
+<g data-t="Evals and training data" data-d="Graders read full trajectories; Hermes exports sessions as training trajectories."><rect class="t" x="420" y="176" width="320" height="40" rx="8"/><text class="h" x="436" y="201">Eval graders, trajectories</text></g>
+<path class="ln" d="M320 125L418 40" marker-end="url(#se1)"/><path class="ln" d="M320 125L418 92" marker-end="url(#se1)"/><path class="ln" d="M320 125L418 144" marker-end="url(#se1)"/><path class="ln" d="M320 125L418 196" marker-end="url(#se1)"/>
+</svg>
+<figcaption>One source, many projections.</figcaption>
+</figure>
+<p>DeepSeek Harness also gives a useful taxonomy of events: <b>session events</b> are durable facts (messages, tool calls and results, permission changes, turn boundaries); <b>agent events</b> describe live execution and can modify work in flight; <b>capability events</b> attach behaviour to subsystem seams such as the filesystem without the loop importing them<span class="cite" data-r="1"></span>. Only session events need to be durable; the others can be in-memory.</p>
+<p>Why append-only, specifically? Three reasons, each tied to another page. It makes <b>crash safety</b> simple: an append either happened or did not, and nothing is ever half-rewritten. It keeps the <b>prompt cache</b> warm, because the history you send is a growing prefix of what you sent before (see <a href="#caching">Caching</a>). And it makes <b>forks</b> cheap: a branch is just a pointer to an earlier event, sharing everything before it.</p>
+
+<h2>A minimal event schema</h2>
+<pre data-lang="json" data-file="one event"><code>{"seq": 184, "session": "s_01", "turn": 12, "step": 3, "parent_seq": 181,
+ "type": "tool_result", "ts": "2026-12-08T10:05:01Z",
+ "tool_call_id": "tc_9", "tool": "bash", "status": "ok",
+ "content_ref": "blob://sha256/ab12…", "model_view": "head+tail 8k",
+ "provenance": "tool:untrusted", "writer": "run_7f2"}</code></pre>
+<ul>
+<li><code>seq</code>: monotonic, so order is unambiguous and gaps are detectable.</li>
+<li><code>parent_seq</code>: forks form a tree that shares a prefix (and a prompt cache).</li>
+<li><code>content_ref</code> and <code>model_view</code>: store large content once by hash, and record exactly what the model was shown.</li>
+<li><code>provenance</code>: who or what produced this content, for memory filtering and security review.</li>
+<li><code>writer</code>: the run that wrote it, for writer-claim checks when runs can overlap.</li>
+</ul>
+
+
+
+<h2>Read-time projection</h2>
+<p>If the log is never edited, how does compaction work? By <b>projection</b>: the messages array sent to the model is computed from the log on every step, and compaction is an event that changes the computation, not the data. Claude Code does exactly this: its session files are mostly append-only, and boundary metadata lets the loader patch the message chain at read time, so compaction never rewrites earlier lines<span class="cite" data-r="3"></span>. Hermes does the session-level equivalent: compression creates a new child session with a parent pointer, so the uncompressed original stays recoverable<span class="cite" data-r="8"></span>.</p>
+<p>The projection has three jobs:</p>
+<ol>
+<li><b>Apply the latest compaction marker</b>: replace everything before it with its summary.</li>
+<li><b>Apply content views</b>: a tool result stored as a 40,000-token blob is shown to the model as its head and tail (the <code>model_view</code> field above).</li>
+<li><b>Repair dangling tool calls</b>: any tool call without a result gets a synthetic "interrupted" result, because the provider rejects a history with an unanswered tool call.</li>
+</ol>
+<p><code>event_store.py</code> implements a complete small store: SQLite in WAL mode, session keys, writer claims, idempotency keys, compaction as a marker, forks as parent pointers, and lanes.</p>
+<pre data-lang="python" data-file="event_store.py"><code>&quot;&quot;&quot;A production-shaped session store in ~150 lines of standard library.
+
+  * SQLite in WAL mode, one append-only `events` table
+  * session keys that encode scope (agent:channel:kind:peer)
+  * fork = new branch whose parent pointer is an earlier event
+  * read-time projection: compaction markers hide old events without deleting them
+  * writer claims: only the run holding the claim may append
+  * idempotency keys: a retried side effect is recorded once
+  * lanes: one run per session at a time, a global cap across sessions
+Run: python event_store.py
+&quot;&quot;&quot;
+from __future__ import annotations
+import asyncio, json, sqlite3, tempfile, time, uuid, pathlib
+
+SCHEMA = &quot;&quot;&quot;
+CREATE TABLE IF NOT EXISTS events(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  session TEXT NOT NULL, branch TEXT NOT NULL, parent_seq INTEGER,
+  type TEXT NOT NULL, body TEXT NOT NULL, writer TEXT, idem TEXT, ts REAL NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS idem_once ON events(session, idem) WHERE idem IS NOT NULL;
+CREATE TABLE IF NOT EXISTS claims(session TEXT PRIMARY KEY, writer TEXT, expires REAL);
+&quot;&quot;&quot;
+
+def session_key(agent: str, channel: str, kind: str, peer: str, scope=&quot;per-channel-peer&quot;) -&gt; str:
+    &quot;&quot;&quot;Scope decides who shares a conversation. &#x27;main&#x27; collapses all DMs into one session.&quot;&quot;&quot;
+    if scope == &quot;main&quot; and kind == &quot;dm&quot;:
+        return f&quot;agent:{agent}:main&quot;
+    return f&quot;agent:{agent}:{channel}:{kind}:{peer}&quot;
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.db.execute(&quot;PRAGMA journal_mode=WAL&quot;); self.db.execute(&quot;PRAGMA synchronous=FULL&quot;)
+        self.db.executescript(SCHEMA)
+
+    # ---- writer claims -------------------------------------------------
+    def claim(self, session, writer, ttl=30.0) -&gt; bool:
+        now = time.time()
+        with self.db:  # one transaction
+            row = self.db.execute(&quot;SELECT writer, expires FROM claims WHERE session=?&quot;, (session,)).fetchone()
+            if row and row[0] != writer and row[1] &gt; now:
+                return False
+            self.db.execute(&quot;INSERT OR REPLACE INTO claims VALUES(?,?,?)&quot;, (session, writer, now + ttl))
+        return True
+
+    def release(self, session, writer):
+        self.db.execute(&quot;DELETE FROM claims WHERE session=? AND writer=?&quot;, (session, writer))
+
+    # ---- append ---------------------------------------------------------
+    def append(self, session, type_, body, *, writer, branch=&quot;main&quot;, idem=None) -&gt; int | None:
+        row = self.db.execute(&quot;SELECT writer, expires FROM claims WHERE session=?&quot;, (session,)).fetchone()
+        if not row or row[0] != writer or row[1] &lt; time.time():
+            raise PermissionError(f&quot;{writer} does not hold the claim on {session}&quot;)
+        head = self.db.execute(&quot;SELECT max(seq) FROM events WHERE session=? AND branch=?&quot;, (session, branch)).fetchone()[0]
+        try:
+            cur = self.db.execute(
+                &quot;INSERT INTO events(session,branch,parent_seq,type,body,writer,idem,ts) VALUES(?,?,?,?,?,?,?,?)&quot;,
+                (session, branch, head, type_, json.dumps(body), writer, idem, time.time()))
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            return None   # idempotency key already recorded: the side effect happened once
+
+    # ---- fork -------------------------------------------------------------
+    def fork(self, session, at_seq, writer) -&gt; str:
+        n = self.db.execute(&quot;SELECT count(DISTINCT branch) FROM events WHERE session=?&quot;, (session,)).fetchone()[0]
+        branch = f&quot;fork{n}&quot;
+        self.db.execute(&quot;INSERT INTO events(session,branch,parent_seq,type,body,writer,ts) VALUES(?,?,?,?,?,?,?)&quot;,
+                        (session, branch, at_seq, &quot;fork&quot;, json.dumps({&quot;from&quot;: at_seq}), writer, time.time()))
+        return branch
+
+    # ---- read: walk parent pointers, then project ----------------------------
+    def chain(self, session, branch=&quot;main&quot;) -&gt; list[dict]:
+        rows = {r[0]: r for r in self.db.execute(
+            &quot;SELECT seq,branch,parent_seq,type,body FROM events WHERE session=?&quot;, (session,))}
+        head = max((s for s, r in rows.items() if r[1] == branch), default=None)
+        out = []
+        while head is not None:
+            seq, br, parent, t, body = rows[head]
+            out.append({&quot;seq&quot;: seq, &quot;type&quot;: t, **json.loads(body)})
+            head = parent
+        return out[::-1]
+
+    def messages(self, session, branch=&quot;main&quot;) -&gt; list[dict]:
+        &quot;&quot;&quot;Read-time projection. A compaction event replaces everything before its
+        &#x27;upto&#x27; seq with its summary -- in the VIEW only; the rows are still on disk.&quot;&quot;&quot;
+        ev = self.chain(session, branch)
+        last_c = max((e for e in ev if e[&quot;type&quot;] == &quot;compaction&quot;), key=lambda e: e[&quot;seq&quot;], default=None)
+        msgs = []
+        if last_c:
+            msgs.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;[summary] &quot; + last_c[&quot;summary&quot;]})
+            ev = [e for e in ev if e[&quot;seq&quot;] &gt; last_c[&quot;upto&quot;] and e[&quot;type&quot;] != &quot;compaction&quot;]
+        open_calls = {}
+        for e in ev:
+            if e[&quot;type&quot;] == &quot;user&quot;: msgs.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: e[&quot;text&quot;]})
+            elif e[&quot;type&quot;] == &quot;tool_use&quot;:
+                msgs.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: f&quot;[tool_use {e[&#x27;id&#x27;]} {e[&#x27;cmd&#x27;]}]&quot;}); open_calls[e[&quot;id&quot;]] = True
+            elif e[&quot;type&quot;] == &quot;tool_result&quot;:
+                msgs.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;[tool_result {e[&#x27;id&#x27;]}] {e[&#x27;out&#x27;]}&quot;}); open_calls.pop(e[&quot;id&quot;], None)
+            elif e[&quot;type&quot;] == &quot;assistant&quot;: msgs.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: e[&quot;text&quot;]})
+        for cid in open_calls:   # repair dangling calls so the history is valid
+            msgs.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;[tool_result {cid}] interrupted (outcome unknown)&quot;})
+        return msgs
+
+# ---- lanes: per-session serial, global cap ------------------------------------
+class Lanes:
+    def __init__(self, global_cap=4):
+        self.global_ = asyncio.Semaphore(global_cap); self.per = {}
+    async def run(self, key, coro_fn):
+        lock = self.per.setdefault(key, asyncio.Lock())
+        async with lock, self.global_:
+            return await coro_fn()
+
+async def lane_demo():
+    lanes, log = Lanes(global_cap=2), []
+    async def job(key, n):
+        log.append(f&quot;start {key[-5:]}#{n}&quot;); await asyncio.sleep(0.01); log.append(f&quot;end   {key[-5:]}#{n}&quot;)
+    a, b, c = (session_key(&quot;main&quot;, &quot;whatsapp&quot;, &quot;dm&quot;, p) for p in (&quot;+9101&quot;, &quot;+9102&quot;, &quot;+9103&quot;))
+    await asyncio.gather(lanes.run(a, lambda: job(a, 1)), lanes.run(a, lambda: job(a, 2)),
+                         lanes.run(b, lambda: job(b, 1)), lanes.run(c, lambda: job(c, 1)))
+    return log
+
+if __name__ == &quot;__main__&quot;:
+    st = Store(pathlib.Path(tempfile.mkdtemp()) / &quot;sessions.db&quot;)
+    s = session_key(&quot;main&quot;, &quot;whatsapp&quot;, &quot;dm&quot;, &quot;+919800000000&quot;)
+    print(&quot;session key:&quot;, s, &quot;| with scope=main:&quot;, session_key(&quot;main&quot;, &quot;whatsapp&quot;, &quot;dm&quot;, &quot;+91...&quot;, scope=&quot;main&quot;))
+
+    print(&quot;\n== writer claims ==&quot;)
+    print(&quot;run_A claims:&quot;, st.claim(s, &quot;run_A&quot;), &quot;| run_B claims while A holds it:&quot;, st.claim(s, &quot;run_B&quot;))
+    try: st.append(s, &quot;user&quot;, {&quot;text&quot;: &quot;hi&quot;}, writer=&quot;run_B&quot;)
+    except PermissionError as e: print(&quot;run_B append refused:&quot;, e)
+
+    print(&quot;\n== a turn, with a retried side effect ==&quot;)
+    st.append(s, &quot;user&quot;, {&quot;text&quot;: &quot;deploy staging and tell me when done&quot;}, writer=&quot;run_A&quot;)
+    st.append(s, &quot;tool_use&quot;, {&quot;id&quot;: &quot;t1&quot;, &quot;cmd&quot;: &quot;deploy staging&quot;}, writer=&quot;run_A&quot;)
+    st.append(s, &quot;tool_result&quot;, {&quot;id&quot;: &quot;t1&quot;, &quot;out&quot;: &quot;deployed v42&quot;}, writer=&quot;run_A&quot;)
+    first = st.append(s, &quot;side_effect&quot;, {&quot;send&quot;: &quot;Staging is on v42&quot;}, writer=&quot;run_A&quot;, idem=&quot;notify-t1&quot;)
+    retry = st.append(s, &quot;side_effect&quot;, {&quot;send&quot;: &quot;Staging is on v42&quot;}, writer=&quot;run_A&quot;, idem=&quot;notify-t1&quot;)
+    print(&quot;notification recorded at seq&quot;, first, &quot;| retry recorded:&quot;, retry)
+    fork_point = st.append(s, &quot;assistant&quot;, {&quot;text&quot;: &quot;Staging is on v42.&quot;}, writer=&quot;run_A&quot;)
+
+    print(&quot;\n== compaction is a marker, not a rewrite ==&quot;)
+    st.append(s, &quot;user&quot;, {&quot;text&quot;: &quot;now run the smoke tests&quot;}, writer=&quot;run_A&quot;)
+    st.append(s, &quot;compaction&quot;, {&quot;upto&quot;: fork_point, &quot;summary&quot;: &quot;Deployed staging v42; user notified.&quot;}, writer=&quot;run_A&quot;)
+    st.append(s, &quot;tool_use&quot;, {&quot;id&quot;: &quot;t2&quot;, &quot;cmd&quot;: &quot;pytest smoke/&quot;}, writer=&quot;run_A&quot;)
+    rows = st.db.execute(&quot;SELECT count(*) FROM events WHERE session=?&quot;, (s,)).fetchone()[0]
+    print(f&quot;rows on disk: {rows} | messages the model sees:&quot;)
+    for m in st.messages(s): print(&quot;  &quot;, m[&quot;role&quot;], &quot;-&gt;&quot;, m[&quot;content&quot;])
+
+    print(&quot;\n== fork from before the smoke tests ==&quot;)
+    br = st.fork(s, fork_point, writer=&quot;run_A&quot;)
+    st.append(s, &quot;user&quot;, {&quot;text&quot;: &quot;roll back instead&quot;}, writer=&quot;run_A&quot;, branch=br)
+    print(f&quot;branch {br}:&quot;, [m[&quot;content&quot;][:28] for m in st.messages(s, br)])
+    st.release(s, &quot;run_A&quot;)
+
+    print(&quot;\n== lanes: same session serial, others parallel, global cap 2 ==&quot;)
+    for line in asyncio.run(lane_demo()): print(&quot;  &quot;, line)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>session key: agent:main:whatsapp:dm:+919800000000 | with scope=main: agent:main:main
+
+== writer claims ==
+run_A claims: True | run_B claims while A holds it: False
+run_B append refused: run_B does not hold the claim on agent:main:whatsapp:dm:+919800000000
+
+== a turn, with a retried side effect ==
+notification recorded at seq 4 | retry recorded: None
+
+== compaction is a marker, not a rewrite ==
+rows on disk: 8 | messages the model sees:
+   user -&gt; [summary] Deployed staging v42; user notified.
+   user -&gt; now run the smoke tests
+   assistant -&gt; [tool_use t2 pytest smoke/]
+   user -&gt; [tool_result t2] interrupted (outcome unknown)
+
+== fork from before the smoke tests ==
+branch fork1: [&#x27;deploy staging and tell me w&#x27;, &#x27;[tool_use t1 deploy staging]&#x27;, &#x27;[tool_result t1] deployed v4&#x27;, &#x27;Staging is on v42.&#x27;, &#x27;roll back instead&#x27;]
+
+== lanes: same session serial, others parallel, global cap 2 ==
+   start +9101#1
+   start +9102#1
+   end   +9101#1
+   end   +9102#1
+   start +9103#1
+   start +9101#2
+   end   +9103#1
+   end   +9101#2</code></pre>
+<p>Read the output section by section:</p>
+<ul>
+<li><b>Writer claims</b>: run A holds the session; run B cannot claim it or append to it. This is the storage-level defence against two runs writing the same conversation.</li>
+<li><b>Retried side effect</b>: the notification is recorded once at seq 4; the retry with the same idempotency key is refused by a unique index and returns <code>None</code>. The caller treats that as "already done" and does not send twice.</li>
+<li><b>Compaction as a marker</b>: eight rows are on disk, but the model sees a summary plus the events after the marker. Nothing was deleted, so an incident review can still read every original event.</li>
+<li><b>Dangling repair</b>: the last tool call has no result yet (as if the process died now), so the projection adds "interrupted (outcome unknown)". The model is told the truth: it does not know whether the tests ran.</li>
+<li><b>Fork</b>: the branch shares the first four events with main and continues differently. No events were copied.</li>
+<li><b>Lanes</b>: two jobs for the same session run one after the other, while different sessions run in parallel up to the global cap of two.</li>
+</ul>
+
+<h2>Concurrency</h2>
+<p>A single CLI user rarely sends a second message while the agent is working. A chat-app user does it constantly ("also update the README", "actually use Postgres"). Two runs writing the same session at once produce interleaved, contradictory histories. The rule is <b>one writer per session</b>, and it has to be enforced twice.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 300" role="img" aria-label="Concurrency: gateway queues, session lanes, global lane, writer claim in storage">
+<defs><marker id="sc2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Inbound messages" data-d="Messages arrive from many users and channels at any time, including while a run for the same session is in progress."><rect class="bx" x="20" y="100" width="130" height="90" rx="10"/><text class="h" x="34" y="126">Messages</text><text class="sm" x="34" y="148">many users,</text><text class="sm" x="34" y="164">any time</text></g>
+<g data-t="Session lane (1 at a time)" data-d="Each session key has its own lane with concurrency 1. A message for a session that is already running waits here, or is folded into the run according to the queue mode."><rect class="b" x="200" y="40" width="180" height="90" rx="10"/><text class="h" x="216" y="66">Session lanes</text><text class="sm" x="216" y="88">one run per session key</text><text class="sm" x="216" y="106">+ queue mode</text></g>
+<g data-t="Global lane (cap N)" data-d="A global cap on concurrent runs across all sessions protects provider rate limits and the machine. OpenClaw's main lane is the simplest example."><rect class="t" x="200" y="160" width="180" height="90" rx="10"/><text class="h" x="216" y="186">Global lane</text><text class="sm" x="216" y="208">cap across sessions</text></g>
+<g data-t="Run" data-d="A worker executes one turn for one session. It acquires a writer claim before appending anything."><rect class="a" x="430" y="100" width="130" height="90" rx="10"/><text class="h" x="446" y="126">Run</text><text class="sm" x="446" y="148">one turn,</text><text class="sm" x="446" y="164">one session</text></g>
+<g data-t="Writer claim in storage" data-d="Defence in depth: even if the scheduler is wrong (two gateway processes, a retried job), storage refuses appends from a run that does not hold the session's claim. Claims expire, so a crashed run does not lock the session forever."><rect class="r" x="610" y="100" width="130" height="90" rx="10"/><text class="h" x="626" y="126">Event log</text><text class="sm" x="626" y="148">writer claim</text><text class="sm" x="626" y="164">checked per append</text></g>
+<path class="ln" d="M150 130L198 90" marker-end="url(#sc2)"/><path class="ln" d="M290 130V158" marker-end="url(#sc2)"/><path class="ln" d="M380 205L428 160" marker-end="url(#sc2)"/><path class="ln" d="M560 145H608" marker-end="url(#sc2)"/>
+</svg>
+<figcaption>Click each box. The scheduler enforces one writer per session; storage checks it again.</figcaption>
+</figure>
+<p><b>In the scheduler</b>, every run for a session key goes through that key's lane, which runs one job at a time, and through a global lane that caps concurrency across sessions<span class="cite" data-r="7"></span>. <b>In storage</b>, a run must hold the session's writer claim to append; OpenClaw uses writer claims per run plus a lock on its state directory against two gateways owning the same store<span class="cite" data-r="7"></span>.</p>
+<h3>Queue modes</h3>
+<p>What happens to a message that arrives for a session that is already running is a product decision. OpenClaw offers four answers: <b>collect</b> it with any others into a single follow-up turn, <b>steer</b> the current run by injecting it at the next step, run it as a separate <b>follow-up</b> turn afterwards, or <b>interrupt</b> the current run<span class="cite" data-r="7"></span>. The queue-mode simulator on the <a href="#agent-loop">Agent loop</a> page plays the same message stream through each mode. Whatever you choose, the injection is itself an event in the log, so replay shows exactly when the model saw it.</p>
+
+<h2>Resume, fork, replay</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 200" role="img" aria-label="Session tree: a fork branches from event 120; both branches share the prefix">
+<defs><marker id="se2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Shared prefix" data-d="Events up to #120 are shared by both branches. Because the rebuilt context is byte-identical up to here, both branches hit the same prompt cache."><circle class="b" cx="60" cy="100" r="16"/><circle class="b" cx="160" cy="100" r="16"/><circle class="b" cx="260" cy="100" r="16"/><text class="sm" x="260" y="140" text-anchor="middle">#120</text></g>
+<g data-t="Original branch" data-d="Resume replays the log to rebuild the messages and continues appending. Crash repair runs during the rebuild."><circle class="t" cx="380" cy="50" r="16"/><circle class="t" cx="480" cy="50" r="16"/><circle class="t" cx="580" cy="50" r="16"/><text class="h" x="610" y="55">original branch</text></g>
+<g data-t="Fork" data-d="A new branch whose first event points at #120 as its parent. Costs nothing until it diverges. Claude Code's fork creates a new session; Pi supports branching sessions directly."><circle class="a" cx="380" cy="150" r="16"/><circle class="a" cx="480" cy="150" r="16"/><text class="h" x="510" y="155">fork: "try the other approach"</text></g>
+<path class="ln" d="M76 100H144" marker-end="url(#se2)"/><path class="ln" d="M176 100H244" marker-end="url(#se2)"/><path class="ln" d="M274 92L364 56" marker-end="url(#se2)"/><path class="ln" d="M396 50H464" marker-end="url(#se2)"/><path class="ln" d="M496 50H564" marker-end="url(#se2)"/><path class="ln" d="M274 108L364 145" marker-end="url(#se2)"/><path class="ln" d="M396 150H464" marker-end="url(#se2)"/>
+</svg>
+<figcaption>Parent pointers make forks cheap and cache-friendly.</figcaption>
+</figure>
+<ul>
+<li><b>Resume</b> rebuilds messages from the log by projection and continues. Because it is the same projection used on every step, a resumed session is indistinguishable from one that never stopped, apart from any interrupted tool calls.</li>
+<li><b>Fork</b> starts a branch whose first event points at an earlier event. Branches share their prefix on disk and, if you send the same bytes, in the prompt cache. Forks are how you "try a different approach from step 12" without losing the original.</li>
+<li><b>Replay</b> rebuilds the exact context of any step: the messages, the tool schemas, the permission mode. It is for debugging and evaluation. It does not re-run the model, whose output is not deterministic; to evaluate a change you re-run from the replayed context and compare.</li>
+</ul>
+<p>One thing should deliberately <i>not</i> be resumed: <b>permissions</b>. Claude Code does not restore session-scoped permission grants on resume or fork<span class="cite" data-r="3"></span>. "Allow <code>rm</code> in this directory for this session" was granted by a human in a particular moment; a resumed session days later is a different trust context.</p>
+
+<h2>Crash recovery, working</h2>
+<p><code>mini_agent.py</code>'s <code>SessionLog</code> repairs dangling tool calls whenever it rebuilds messages. This script simulates a crash between a tool call and its result, then resumes in a fresh process:</p>
+<pre data-lang="python" data-file="session_demo.py"><code>&quot;&quot;&quot;session_demo.py - crash in the middle of a tool call, then resume from the log. Run: python session_demo.py&quot;&quot;&quot;
+import json, pathlib, tempfile
+from mini_agent import SessionLog
+
+path = pathlib.Path(tempfile.mkdtemp()) / &quot;session.jsonl&quot;
+log = SessionLog(path)
+log.append(&quot;user&quot;, text=&quot;Run the migration and report.&quot;)
+log.append(&quot;assistant&quot;, content=[{&quot;type&quot;: &quot;tool_use&quot;, &quot;id&quot;: &quot;toolu_1&quot;, &quot;name&quot;: &quot;bash&quot;,
+                                  &quot;input&quot;: {&quot;command&quot;: &quot;./migrate.sh&quot;}}])
+# --- the process is killed here: the tool call has no result in the log ---
+
+resumed = SessionLog(path)                       # a new process opens the same file
+msgs = resumed.messages()
+print(&quot;events on disk:&quot;, resumed.seq)
+for m in msgs:
+    print(m[&quot;role&quot;], &quot;-&gt;&quot;, json.dumps(m[&quot;content&quot;])[:110])
+</code></pre>
+<pre data-lang="text" data-file="output"><code>events on disk: 2
+user -> "Run the migration and report."
+assistant -> [{"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "./migrate.sh"}}]
+user -> [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "interrupted", "is_error": true}]</code></pre>
+<p>The rebuilt history is valid for the API again, and the model learns the command was interrupted. Whether <code>./migrate.sh</code> actually ran is unknown, which is the next problem.</p>
+
+
+
+<h2>Durability in the real world</h2>
+<ul>
+<li><b>Side effects are not undone.</b> DeepSeek Harness notes that unloading a plugin removes its registrations but does not undo shell commands it ran<span class="cite" data-r="2"></span>. Checkpoint what is reversible (git commits; Claude Code's file-history snapshots<span class="cite" data-r="3"></span>) and be explicit about what is not. OpenClaw treats a tool that times out as having an unknown outcome<span class="cite" data-r="9"></span>; tell the model so.</li>
+<li><b>Idempotency.</b> Retried side-effecting requests need idempotency keys and a dedupe window, as OpenClaw's gateway requires for <code>send</code> and <code>agent</code><span class="cite" data-r="7"></span>.</li>
+<li><b>One writer per session.</b> Enforce it in the scheduler, then defend it in storage with writer claims (OpenClaw) or a lock. Use SQLite in WAL mode or an fsync'd append-only file.</li>
+<li><b>Secrets in transcripts.</b> Transcripts hold everything the agent saw. Encrypt at rest, set retention, redact before export or training.</li>
+<li><b>Permissions are not state to resume.</b> Claude Code deliberately does not restore session-scoped permissions on resume or fork<span class="cite" data-r="3"></span>. Grants should not outlive the trust context they were given in.</li>
+<li><b>Multi-user servers.</b> One service owns session state; clients read through it, as OpenClaw's gateway owns its store. That generalizes to a session service on Postgres plus blob storage.</li>
+</ul>
+
+
+<h2>Storage choices</h2>
+<table class="stack"><thead><tr><th>Store</th><th>Good for</th><th>Watch out for</th></tr></thead><tbody>
+<tr><td>JSONL file per session, fsync per append</td><td>CLIs; trivially inspectable with <code>jq</code>; what Claude Code uses</td><td>No cross-session queries; concurrent writers need an external lock</td></tr>
+<tr><td>SQLite (WAL) per agent or per host</td><td>Gateways on one machine; full-text search (Hermes uses FTS5); transactions for claims and idempotency</td><td>One writer process at a time per database file</td></tr>
+<tr><td>Postgres events table + blob store</td><td>Multi-worker services; tenant isolation; retention policies</td><td>Keep large tool outputs out of rows; index (session, seq)</td></tr>
+</tbody></table>
+<p>Whatever the store, keep large content (tool outputs, file snapshots) in a content-addressed blob store and reference it by hash from the event. Events stay small, identical outputs are stored once, and a retention job can delete blobs without rewriting the log.</p>
+
+<h2>How six harnesses store sessions</h2>
+<table class="stack"><thead><tr><th>Harness</th><th>Storage</th><th>Notable properties</th></tr></thead><tbody>
+<tr><td>Claude Code</td><td>Mostly append-only JSONL per session; events include messages, compaction markers, file-history snapshots, attribution snapshots and content-replacement records; a global prompt history; sidechain files per subagent<span class="cite" data-r="3"></span></td><td>Boundary metadata lets the loader patch the message chain at read time, so compaction never rewrites earlier lines. File checkpoints for rewinding edits. Resume and fork do not restore session-scoped permissions.</td></tr>
+<tr><td>Codex</td><td>Local rollout files; the full history is sent with every request<span class="cite" data-r="4"></span></td><td>No provider-side conversation state; encrypted reasoning items carry across turns</td></tr>
+<tr><td>Pi</td><td>Session files with continue, resume and branching; HTML export<span class="cite" data-r="5"></span></td><td>Context serializes to JSON and resumes on any provider</td></tr>
+<tr><td>OpenClaw</td><td>Per-agent store on the gateway host (JSONL transcripts with an index in early versions; a per-agent SQLite database in later ones)<span class="cite" data-r="6"></span></td><td>Writer claims per run, a state-directory lock against concurrent owners, idempotency keys on side-effecting methods; events are not replayed to clients, which must refresh after gaps<span class="cite" data-r="7"></span></td></tr>
+<tr><td>Hermes</td><td>SQLite database with FTS5 full-text search<span class="cite" data-r="8"></span></td><td>Parent/child lineage across compressions; per-platform isolation; atomic writes with contention handling</td></tr>
+<tr><td>DeepSeek Harness</td><td>Typed append-only event log behind a storage plugin<span class="cite" data-r="1"></span></td><td>Single source for resume, fork, search, replay and the trajectory view</td></tr>
+</tbody></table>
+
+
+
+<h2>Test it</h2>
+<ul>
+<li><b>Crash-resume</b>: kill the process at random points across 100 runs and resume each. Pass when no history is invalid, no side effect happened twice, and the resumed agent finishes the task.</li>
+<li><b>Concurrency</b>: send five messages to one session within a second. Pass when exactly one run is active at any time and every message appears in the log in order.</li>
+<li><b>Fork and cache</b>: fork 20 sessions at a random step and confirm the first forked call reads the shared prefix from cache.</li>
+<li><b>Replay fidelity</b>: for 50 random steps, rebuild the context from the log and compare its hash with the request that was actually sent.</li>
+</ul>
+<div class="keys"><h4>Key takeaways</h4><ul><li>Session keys encode scope; scope decides what is shared and what memory may load.</li><li>The event log is the truth; the messages array is a projection computed on every step.</li><li>Compaction is a marker; dangling calls are repaired in the view; nothing is deleted.</li><li>One writer per session: lanes in the scheduler, writer claims in storage.</li><li>Idempotency keys for side effects; unknown outcomes stay unknown.</li><li>Do not resume permissions.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Habr. <a href="https://habr.com/en/articles/1070958/">DeepSeek Harness: architecture</a>. 2026.</li>
+<li>DataCamp. <a href="https://www.datacamp.com/blog/what-is-deepseek-harness">What is DeepSeek Harness?</a> 2026.</li>
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026. Section 9.</li>
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+<li>Mario Zechner. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li>Atlantic.net. <a href="https://www.atlantic.net/cloud-platform/openclaw-architecture/">OpenClaw architecture: from LLM to stateful AI agent</a>. 2026.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/architecture.md">Gateway architecture</a> (documentation).</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture</a>.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/agent-loop.md">Agent loop</a> (documentation).</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/session.md">Sessions</a> (documentation).</li>
+<li>Roy Osherove. <a href="https://gist.github.com/royosherove/971c7b4a350a30ac8a8dad41604a95a0">OpenClaw: architecture deep dive</a>. February 2026.</li>
+</ol>

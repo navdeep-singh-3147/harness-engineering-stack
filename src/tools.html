@@ -1,0 +1,114 @@
+<header class="ph"><div class="eb">Primitives · 6 of 11</div><h1>Tools and the action interface</h1>
+<p class="lead">Tools are the agent's hands, described in text the model reads on every call. This page covers how to write tool definitions, the three ways tools can reach a model and what each does to the context window, the execution pipeline every call should pass through, how real harnesses assemble their tool pools, and when MCP is worth its cost.</p>
+<div class="meta"><span>Runnable: code_mode.py</span><span>2 interactive diagrams</span></div></header>
+
+<h2>The problem</h2>
+<p>Your agent has sixty tools. It keeps choosing <code>search_files</code> when <code>grep</code> was right, every call carries eighteen thousand tokens of schemas, and a three-step data task drags fifty thousand tokens of intermediate JSON through the window. The tool layer is where harnesses disagree most, along one axis: <b>how many tools, and how do they reach the model?</b> Pi ships four<span class="cite" data-r="1"></span>; Claude Code can assemble up to fifty-four built-ins plus MCP tools<span class="cite" data-r="2"></span>; Hermes registers more than seventy across about twenty-eight toolsets<span class="cite" data-r="3"></span>. All three work. Understanding why is the subject of this page.</p>
+
+<h2>A tool, from the model's side</h2>
+<p>A tool is a name, a description and a JSON Schema for its arguments. The model never sees your code. It sees only this text, on every call, and chooses by reading it.</p>
+<pre data-lang="json" data-file="edit tool definition"><code>{
+  "name": "edit",
+  "description": "Replace one exact occurrence of old_text with new_text in a file. Fails if old_text is missing or appears more than once; add surrounding lines to disambiguate. Read the file first.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path":     {"type": "string", "description": "Path relative to the workspace root"},
+      "old_text": {"type": "string"},
+      "new_text": {"type": "string"}
+    },
+    "required": ["path", "old_text", "new_text"]
+  }
+}</code></pre>
+<p>Treat the description as a prompt: say <b>when</b> to use the tool, what <b>failure</b> looks like, and what to <b>do</b> about it. The description above teaches the model to recover from its own most common error before it happens.</p>
+
+<h2>Three ways tools reach the model</h2>
+<p>The difference that matters is where intermediate data flows. Click a column.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 320" role="img" aria-label="Three tool designs compared by where intermediate data flows">
+<defs><marker id="to1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="A · Function calling" data-d="One schema per tool, sent every call. Each result enters the context, so a multi-step data task routes all intermediate data through the window and re-reads it every step. Simple and well trained; costly at scale. This is how MCP tools reach the model."><rect class="b" x="20" y="20" width="230" height="280" rx="12"/><text class="h" x="36" y="44">A · Function calling</text><text class="sm" x="36" y="64">one schema per tool</text><rect class="bx" x="40" y="84" width="190" height="34" rx="6"/><text class="sm" x="135" y="105" text-anchor="middle">model → list_orders()</text><rect class="bx" x="40" y="134" width="190" height="34" rx="6"/><text class="sm" x="135" y="155" text-anchor="middle">~4k tokens back to model</text><rect class="bx" x="40" y="184" width="190" height="34" rx="6"/><text class="sm" x="135" y="205" text-anchor="middle">model → get_customer() ×N</text><text class="sm" x="36" y="246">every result passes through</text><text class="sm" x="36" y="262">the window</text><text class="sm" x="36" y="286">Most harnesses; MCP</text></g>
+<g data-t="B · Bash as the universal tool" data-d="A shell plus file tools. The model uses CLIs, pipes and jq, reading --help or a README when needed. Pipes keep intermediate data out of context and schema cost stays tiny. Pi's thesis; also Terminus 2 and DeepSeek Harness's Minimal preset."><rect class="t" x="265" y="20" width="230" height="280" rx="12"/><text class="h" x="281" y="44">B · Bash as the tool</text><text class="sm" x="281" y="64">read, write, edit, bash</text><rect class="bx" x="285" y="84" width="190" height="34" rx="6"/><text class="sm" x="380" y="105" text-anchor="middle">bash("tool --help")</text><rect class="bx" x="285" y="134" width="190" height="34" rx="6"/><text class="sm" x="380" y="155" text-anchor="middle">bash("a | jq … | b")</text><rect class="bx" x="285" y="184" width="190" height="34" rx="6"/><text class="sm" x="380" y="205" text-anchor="middle">only final output returns</text><text class="sm" x="281" y="246">pipes keep data out;</text><text class="sm" x="281" y="262">tiny schema cost</text><text class="sm" x="281" y="286">Pi, Terminus 2, dsh Minimal</text></g>
+<g data-t="C · Code mode" data-d="Tools are exposed as a typed SDK. The model writes a program that calls them; loops and filters run in code, and only what the program prints returns. Every SDK call still passes the same policy as a direct call. DeepSeek Harness's PTC preset and Hermes's execute_code."><rect class="a" x="510" y="20" width="230" height="280" rx="12"/><text class="h" x="526" y="44">C · Code mode</text><text class="sm" x="526" y="64">tools as an SDK</text><rect class="bx" x="530" y="84" width="190" height="34" rx="6"/><text class="sm" x="625" y="105" text-anchor="middle">model writes a script</text><rect class="bx" x="530" y="134" width="190" height="34" rx="6"/><text class="sm" x="625" y="155" text-anchor="middle">script calls tools (RPC)</text><rect class="bx" x="530" y="184" width="190" height="34" rx="6"/><text class="sm" x="625" y="205" text-anchor="middle">only print() returns</text><text class="sm" x="526" y="246">same policy checks;</text><text class="sm" x="526" y="262">one inference step</text><text class="sm" x="526" y="286">dsh PTC, Hermes execute_code</text></g>
+<path class="ln" d="M135 118V132" marker-end="url(#to1)"/><path class="ln" d="M135 168V182" marker-end="url(#to1)"/><path class="ln" d="M380 118V132" marker-end="url(#to1)"/><path class="ln" d="M380 168V182" marker-end="url(#to1)"/><path class="ln" d="M625 118V132" marker-end="url(#to1)"/><path class="ln" d="M625 168V182" marker-end="url(#to1)"/>
+</svg>
+<figcaption>In A, intermediate data flows through the context window; in B and C it stays in the execution environment.</figcaption>
+</figure>
+<h3>Why bash is enough, sometimes</h3>
+<p>Pi's author built his coding agent on exactly four tools (read, write, edit, bash) with read-only grep, find and ls available but off by default, and a system prompt under a thousand tokens including tool definitions<span class="cite" data-r="1"></span>. His argument: frontier models are heavily trained on coding-agent work, so a shell plus files covers most needs, and every additional schema costs context forever. He also cites Terminus 2, a minimal tmux-only agent, as competitive on Terminal-Bench<span class="cite" data-r="1"></span>. The counter-argument is safety and observability: a shell can do anything, which makes per-action policy hard (see <a href="#permissions">Permissions</a>).</p>
+<h3>Code mode, worked through</h3>
+<p>Task: email the account managers of customers whose last three orders all failed. With function calling, 400 order rows enter the context, then one <code>get_customer</code> call per match, then one email per manager, each step re-reading the growing history. In code mode, the model writes one script. DeepSeek Harness's PTC preset generates an SDK and runs scripts through <code>run_code</code> under the same policy checks as direct calls<span class="cite" data-r="4"></span>; Hermes's <code>execute_code</code> runs Python that calls tools over RPC, collapsing multi-step pipelines into one inference call<span class="cite" data-r="5"></span>. Here is a runnable miniature:</p>
+{{code:code_mode.py}}
+<pre data-lang="text" data-file="output"><code>returned to the model: notified 1 managers: ['acme']
+tool calls made: 3 | rows that never entered context: 400
+direct function calling would have put ~ 4100 tokens of rows into context</code></pre>
+<div class="warn"><h4>Code mode must not bypass policy</h4><p style="margin:0">The script runs tools through the same <code>policy()</code> as a direct call: try changing a recipient to an external address and the script raises. The <code>exec</code> here is an illustration; model-written code must run inside a real sandbox (see <a href="#sandboxing">Sandboxing</a>), never in your harness process.</p></div>
+
+<h2>The execution pipeline</h2>
+<p>The model requests a tool by name; the runtime decides whether and how it runs. DeepSeek Harness publishes the cleanest pipeline: pre-execute hooks, permission and policy handling, execution by a provider, post-execute hooks, then a durable tool result<span class="cite" data-r="6"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 170" role="img" aria-label="Tool call pipeline">
+<defs><marker id="to2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Tool call" data-d="Name and arguments from the model, possibly still streaming."><rect class="b" x="10" y="40" width="110" height="60" rx="10"/><text class="h" x="65" y="66" text-anchor="middle">Tool call</text><text class="sm" x="65" y="84" text-anchor="middle">from model</text></g>
+<g data-t="Validate" data-d="Check arguments against the schema before anything runs. OpenClaw validates arguments against the schema before execution; Pi validates with TypeBox and AJV."><rect class="bx" x="135" y="40" width="110" height="60" rx="10"/><text class="h" x="190" y="66" text-anchor="middle">Validate</text><text class="sm" x="190" y="84" text-anchor="middle">schema, types</text></g>
+<g data-t="Pre hooks" data-d="User or plugin code that can rewrite arguments, add context or block the call. In Claude Code a PreToolUse hook can deny, ask or modify input; an allow from a hook does not skip later checks. In OpenClaw, before_tool_call with block: true is terminal."><rect class="t" x="260" y="40" width="110" height="60" rx="10"/><text class="h" x="315" y="66" text-anchor="middle">Pre hooks</text><text class="sm" x="315" y="84" text-anchor="middle">rewrite, block</text></g>
+<g data-t="Policy" data-d="Rules, modes, classifiers and approvals decide allow, ask or deny. See the Permissions page."><rect class="a" x="385" y="40" width="110" height="60" rx="10"/><text class="h" x="440" y="66" text-anchor="middle">Policy</text><text class="sm" x="440" y="84" text-anchor="middle">allow/ask/deny</text></g>
+<g data-t="Execute" data-d="The provider behind the tool runs it inside the sandbox. Swapping a local provider for a remote one does not change the model-facing tool."><rect class="r" x="510" y="40" width="110" height="60" rx="10"/><text class="h" x="565" y="66" text-anchor="middle">Execute</text><text class="sm" x="565" y="84" text-anchor="middle">in sandbox</text></g>
+<g data-t="Post hooks and budget" data-d="Redact secrets, transform MCP output, sanitize before logging, cap size and store the full result by reference. OpenClaw sanitizes results before logging and offers a tool_result_persist hook."><rect class="t" x="635" y="40" width="115" height="60" rx="10"/><text class="h" x="692" y="66" text-anchor="middle">Post hooks</text><text class="sm" x="692" y="84" text-anchor="middle">redact, budget</text></g>
+<path class="ln" d="M120 70H133" marker-end="url(#to2)"/><path class="ln" d="M245 70H258" marker-end="url(#to2)"/><path class="ln" d="M370 70H383" marker-end="url(#to2)"/><path class="ln" d="M495 70H508" marker-end="url(#to2)"/><path class="ln" d="M620 70H633" marker-end="url(#to2)"/>
+<path class="lnC dash" d="M190 100V140H692V102" marker-end="url(#to2)"/><text class="sm" x="200" y="134">any stage can short-circuit to a result the model reads</text>
+</svg>
+<figcaption>Nothing in this pipeline throws an exception into the loop.</figcaption>
+</figure>
+<p>Claude Code exposes these seams to users as hooks: 27 lifecycle events, fifteen with event-specific output schemas that can make permission decisions, inject context, modify input, transform MCP results or control retries. Hooks can be shell commands, LLM prompts, HTTP calls or agentic verifiers, and they cost no context by default<span class="cite" data-r="2"></span>. OpenClaw's plugin hooks include <code>before_tool_call</code>, <code>after_tool_call</code> and <code>tool_result_persist</code>; a <code>block: true</code> from <code>before_tool_call</code> is terminal and stops lower-priority handlers<span class="cite" data-r="7"></span>.</p>
+
+<h2>How harnesses assemble the tool pool</h2>
+<p>Claude Code's assembly is a good template for a large harness<span class="cite" data-r="2"></span>:</p>
+<ol class="walk">
+<li>Collect base tools: up to 54, of which 19 are always present and 35 depend on feature flags, environment and user type.</li>
+<li>Filter by mode; a simple mode leaves only Bash, Read and Edit.</li>
+<li>Strip tools that deny rules block outright, <i>before</i> the model ever sees them: a tool the model cannot use should not cost context or invite attempts.</li>
+<li>Merge MCP tools; on a name collision, the built-in wins.</li>
+<li>Keep some tools deferred: hidden until the model finds them through a tool-search tool.</li>
+</ol>
+<p>It also ranks its four extension mechanisms by context cost, lowest to highest: hooks (zero by default), skills (only descriptions in the prompt), plugins (a packaging layer that can contribute ten component types), and MCP (tool schemas consume the window)<span class="cite" data-r="2"></span>. Use that ranking when deciding how to add a capability.</p>
+<table class="stack"><thead><tr><th>Harness</th><th>Tool surface</th></tr></thead><tbody>
+<tr><td>Claude Code</td><td>Up to 54 built-ins plus MCP; deferred tools; concurrency classes<span class="cite" data-r="2"></span></td></tr>
+<tr><td>Codex</td><td>Its shell tool and plan-update tool, provider tools such as web search, and configured MCP tools, enumerated deterministically<span class="cite" data-r="8"></span></td></tr>
+<tr><td>Pi</td><td>read, write, edit, bash; extensions add more<span class="cite" data-r="1"></span></td></tr>
+<tr><td>Hermes</td><td>70+ tools in about 28 toolsets; each tool file self-registers at import; terminal over six backends<span class="cite" data-r="3"></span></td></tr>
+<tr><td>DeepSeek Harness</td><td>Per preset: Standard, PTC (code mode), Minimal (persistent shell and string-replace editor), Creator<span class="cite" data-r="4"></span></td></tr>
+</tbody></table>
+
+<h2>Rules for designing tools</h2>
+<ol>
+<li><b>Split what the model sees from what the user sees.</b> Pi's tools return one output for the model and a separate <code>details</code> payload for the UI, and can return images<span class="cite" data-r="1"></span>. A coloured diff in the terminal costs the model nothing.</li>
+<li><b>Budget every result</b>, storing the full output and returning head, tail and a handle.</li>
+<li><b>Fail helpfully.</b> "old_text appears 3 times (lines 12, 40, 88); include more context" beats "error".</li>
+<li><b>Prefer exact-match edits.</b> String replacement fails visibly on ambiguity; whole-file rewrites silently drop lines in long files; line-number edits break after the first insertion. Pi's edit tool and DeepSeek Harness's Minimal editor both use exact replacement.</li>
+<li><b>Mark concurrency</b>: safe or exclusive (see <a href="#agent-loop">The agent loop</a>).</li>
+<li><b>Few, orthogonal tools.</b> If two tools could plausibly do a job, the model will sometimes pick the wrong one. Merge or sharpen descriptions.</li>
+<li><b>Deterministic order</b>, for the cache.</li>
+<li><b>Capability seams, not hard-wired backends.</b> In DeepSeek Harness a seam has a service definition, a provider and a consumer; swapping a local sandbox for a remote one leaves the model-facing tool unchanged<span class="cite" data-r="6"></span>. Hermes runs one terminal tool over local, Docker, SSH, Daytona, Modal and Vercel Sandbox backends<span class="cite" data-r="3"></span>.</li>
+</ol>
+
+<h2>MCP: when it pays</h2>
+<p>The Model Context Protocol standardizes plugging a tool server into any harness. Claude Code accepts MCP servers from project, user, local and enterprise scopes over stdio, SSE, HTTP, WebSocket and other transports, merging them into one flat pool<span class="cite" data-r="2"></span>. It wins for third-party systems with their own authentication. It costs context (every listed schema, every call) and cache stability (servers can announce tool-list changes mid-session)<span class="cite" data-r="8"></span>. Pi omits it on purpose, preferring CLI tools whose README the agent reads only when needed<span class="cite" data-r="1"></span>.</p>
+<p>One security fact matters more than the rest: Codex's sandbox applies to its own shell tool, and stdio MCP servers are not sandboxed automatically; OpenAI shows how to wrap one with <code>codex sandbox</code> and a profile without network<span class="cite" data-r="9"></span>. Treat every MCP server as code you chose to run with your user's privileges.</p>
+
+<h2>Test it: the tool ablation</h2>
+<p>Run the same 50 tasks with 4, 15 and 50 tools, then with code mode. Plot success rate, tokens per task, and wrong-tool rate (calls to a tool a reviewer would not have chosen). This single experiment answers "how many tools" for your model and workload better than any opinion, including the ones on this page.</p>
+<div class="keys"><h4>Key takeaways</h4><ul><li>The description is a prompt: when to use, how it fails, how to recover.</li><li>Choose how data flows: through context (function calls) or around it (bash pipes, code mode).</li><li>One pipeline for every call; failures become results.</li><li>Strip unusable tools before the model sees them; defer rarely used ones.</li><li>MCP servers are code with your privileges; wrap them.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Mario Zechner. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026. Section 6 and tool pool assembly.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture</a>.</li>
+<li>DataCamp. <a href="https://www.datacamp.com/blog/what-is-deepseek-harness">What is DeepSeek Harness?</a> 2026.</li>
+<li>agentic-ai docs. <a href="https://agentic-ai.readthedocs.io/en/latest/AgentPlatforms/hermes-agent/">Hermes Agent (Nous Research)</a>.</li>
+<li>Habr. <a href="https://habr.com/en/articles/1070958/">DeepSeek Harness: architecture</a>. 2026.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/agent-loop.md">Agent loop</a> (documentation).</li>
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/index/inside-the-codex-sandbox/">Inside the Codex sandbox</a>. November 2026.</li>
+</ol>

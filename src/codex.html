@@ -1,0 +1,196 @@
+<header class="ph"><div class="eb">Harnesses · Codex</div><h1>Codex</h1>
+<p class="lead">OpenAI's coding agent harness, shared by the CLI, the IDE extension, the desktop app and the cloud agent. Its two big investments sit at opposite ends of a turn: a request built so the prompt cache almost never misses, and kernel-level enforcement for everything the shell does. This deep dive covers the loop, the cache discipline, compaction, permission profiles and the escalation protocol, the sandbox on Linux, macOS and Windows, the network proxy, enterprise controls, and what OpenAI's own team learned building with it.</p>
+<div class="meta"><span>Rust (codex-rs, 60+ crates)</span><span>Apache-2.0</span><span>Runnable: execpolicy_mini.py</span></div></header>
+
+<p class="thesis">Enforce at the operating system, design for the Responses API, keep the client stateless, and never break the cache.</p>
+<p>Codex was open-sourced in April 2025 as TypeScript and rewritten in Rust the same year; a source walkthrough counts more than 60 crates in the <code>codex-rs</code> workspace, with <code>core</code> holding the loop and tool execution<span class="cite" data-r="4"></span>. OpenAI's three engineering posts on it, on the agent loop, on harness engineering and on the sandbox, are the most detailed primary material published about any harness<span class="cite" data-r="1"></span><span class="cite" data-r="2"></span><span class="cite" data-r="3"></span>. If you read only one harness's own documentation in depth, make it this one.</p>
+<p>This page covers:</p>
+<blockquote><ol>
+<li><b>The architecture</b> and a request traced end to end</li>
+<li><b>The cache discipline</b> that makes a stateless client affordable</li>
+<li><b>Permission profiles and the escalation protocol</b></li>
+<li><b>The sandbox</b> on Linux, macOS and Windows</li>
+<li><b>The network proxy</b> and why DNS is resolved last</li>
+<li><b>Enterprise controls and MCP</b>, and the tradeoffs OpenAI states openly</li>
+<li><b>Harness engineering inside OpenAI</b>, and what to steal</li>
+</ol></blockquote>
+
+<h2>Architecture</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 380" role="img" aria-label="Codex architecture">
+<defs><marker id="cx1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Input list, in a fixed order" data-d="Instructions (model_instructions_file or the model's defaults), tool definitions in deterministic order, permission and environment messages, AGENTS.md content, then the conversation. Anything that changes mid-session is appended as a new message, never edited in place, so the prefix keeps hitting the cache."><rect class="b" x="20" y="20" width="220" height="230" rx="12"/><text class="h" x="36" y="44">Input list (fixed order)</text><text class="sm" x="36" y="70">1 instructions</text><text class="sm" x="36" y="92">2 tools, sorted</text><text class="sm" x="36" y="114">3 permissions / sandbox msg</text><text class="sm" x="36" y="136">4 AGENTS.md, by specificity</text><text class="sm" x="36" y="158">5 environment context</text><text class="sm" x="36" y="180">6 conversation items</text><text class="sm" x="36" y="212">changes → appended,</text><text class="sm" x="36" y="228">never edited</text></g>
+<g data-t="Responses API over SSE" data-d="The client sends the full item list each request (stateless, compatible with Zero Data Retention) and streams Server-Sent Events back. Reasoning and function-call output items become input items for the next request. Encrypted reasoning content is carried forward."><rect class="t" x="280" y="20" width="200" height="110" rx="12"/><text class="h" x="296" y="44">Responses API</text><text class="sm" x="296" y="68">stateless requests, SSE</text><text class="sm" x="296" y="88">output items → next input</text><text class="sm" x="296" y="108">encrypted reasoning carried</text></g>
+<g data-t="Compaction endpoint" data-d="Past auto_compact_limit, Codex calls /responses/compact and replaces its input list with what the endpoint returns, including an opaque encrypted item that preserves the model's latent understanding."><rect class="t" x="280" y="150" width="200" height="100" rx="12"/><text class="h" x="296" y="174">Compact endpoint</text><text class="sm" x="296" y="198">past auto_compact_limit,</text><text class="sm" x="296" y="216">input replaced by result</text></g>
+<g data-t="Approval and permission profiles" data-d="A shell call can ask for more than the current profile allows. Inside the profile: runs at once. Beyond it: the user, or an automatic reviewer, decides. Named profiles bundle filesystem and network limits; enterprises can pin them with requirements.toml."><rect class="a" x="520" y="20" width="220" height="110" rx="12"/><text class="h" x="536" y="44">Approvals</text><text class="sm" x="536" y="68">named permission profiles</text><text class="sm" x="536" y="88">per-command escalation</text><text class="sm" x="536" y="108">requirements.toml pins</text></g>
+<g data-t="OS sandbox" data-d="Linux: codex-linux-sandbox launches bubblewrap with a constructed filesystem view (.git and config protected read-only), unshares PID and IPC, applies seccomp under no_new_privs. macOS: Seatbelt profiles. Windows: moving to Microsoft MXC containers. Network leaves only through a host proxy that resolves DNS after the allow decision."><rect class="r" x="520" y="150" width="220" height="100" rx="12"/><text class="h" x="536" y="174">OS sandbox</text><text class="sm" x="536" y="198">bwrap + seccomp / Seatbelt /</text><text class="sm" x="536" y="216">Windows; egress via proxy</text></g>
+<g data-t="Rollout files" data-d="Each session is recorded locally as a rollout file, which resume and fork read back."><rect class="bx" x="280" y="280" width="200" height="80" rx="12"/><text class="h" x="296" y="304">Rollout files</text><text class="sm" x="296" y="326">local session record</text></g>
+<path class="ln" d="M240 75H278" marker-end="url(#cx1)"/><path class="ln" d="M480 75H518" marker-end="url(#cx1)"/><path class="ln" d="M630 130V148" marker-end="url(#cx1)"/><path class="ln" d="M380 130V148" marker-end="url(#cx1)"/><path class="ln" d="M380 250V278" marker-end="url(#cx1)"/>
+</svg>
+<figcaption>Click a box. Left: the cache-friendly request. Right: the enforcement path for shell commands.</figcaption>
+</figure>
+
+<h2>What happens when you type a message</h2>
+<ol class="walk">
+<li><b>The input list is built</b> in a fixed order: instructions, tools (Codex's own shell and plan tools, provider tools such as web search, then MCP tools in deterministic order), permission and environment messages, AGENTS.md content, then the conversation<span class="cite" data-r="1"></span>.</li>
+<li><b>The whole list goes to the Responses API</b>; the client keeps no server-side conversation state, which keeps it compatible with Zero Data Retention. Output items stream back as Server-Sent Events, and reasoning and function-call items become input items for the next request<span class="cite" data-r="1"></span>.</li>
+<li><b>A shell call arrives tagged with what it needs.</b> Inside the current permission profile it runs at once in the OS sandbox; asking for more goes to you or to automatic review<span class="cite" data-r="3"></span>.</li>
+<li><b>On Linux</b>, a helper launches bubblewrap with a constructed filesystem view, unshares IPC and PID (and the network unless the proxy is on), and applies a seccomp filter with <code>no_new_privs</code><span class="cite" data-r="3"></span>.</li>
+<li><b>Results are appended</b> and the loop calls the model again. If you change the sandbox mode or working directory mid-session, Codex appends a new message describing the change instead of editing the earlier one<span class="cite" data-r="1"></span>.</li>
+<li><b>Past <code>auto_compact_limit</code></b>, Codex calls the compact endpoint and replaces its input with what comes back<span class="cite" data-r="1"></span>.</li>
+<li><b>The turn ends</b> on an assistant message with no tool calls. The session is recorded locally as a rollout file.</li>
+</ol>
+
+<h2>The cache discipline</h2>
+<p>Because the client re-sends everything every step, the only thing that makes a long session affordable is the provider's prefix cache. OpenAI's loop post lists what breaks it: changing the tool list mid-conversation, reordering MCP tools, changing the model, and editing earlier instructions<span class="cite" data-r="1"></span>. The team argues that with a warm cache, sampling cost grows roughly linearly over a session even though the JSON sent grows quadratically<span class="cite" data-r="1"></span>. Codex's rules follow directly:</p>
+<ul>
+<li><b>Anything that changes is appended, never edited.</b> A new sandbox mode becomes a new developer message; a new working directory becomes a new environment message.</li>
+<li><b>Anything enumerated is sorted.</b> MCP tools are listed in a deterministic order, after a bug in which inconsistent ordering broke the cache<span class="cite" data-r="1"></span>.</li>
+<li><b>Nothing volatile goes near the top.</b> Instructions come from a file or the model's defaults and stay fixed for the session.</li>
+</ul>
+<p>The <a href="#caching">Caching</a> page generalizes these rules and includes <code>prefix_diff.py</code>, which finds the exact block that broke a cache.</p>
+
+<h2>Compaction: a server-side endpoint</h2>
+<p>Codex does not summarize in the client. Past a configurable <code>auto_compact_limit</code>, it calls the Responses API's compact endpoint and replaces its input list with the result, which includes an opaque, encrypted item that carries the model's latent understanding of the conversation forward<span class="cite" data-r="1"></span>. The tradeoff is clear: you cannot read or lint the summary (as the <a href="#compaction">Compaction</a> page recommends), but the provider can encode more than text, and the client stays simple and stateless.</p>
+
+<h2>Permission profiles</h2>
+<p>A permission profile bundles filesystem and network rules. The built-in workspace profile treats the Git repository as the root: writes are allowed in the workspace, broad reads are allowed, the network is off, and <code>.agents</code>, <code>.aws</code>, <code>.codex</code> and <code>.git</code> are read-only even though they sit inside it<span class="cite" data-r="3"></span>. A full-access profile turns the limits off. Custom profiles live in <code>config.toml</code>, can extend another profile, and mark paths as read, write or deny, with rules that can be written relative to each workspace root<span class="cite" data-r="3"></span>.</p>
+<p>Why is <code>.git</code> read-only inside a writable workspace? Because files under <code>.git/hooks</code> are executed later by Git on the developer's machine, outside any sandbox. A writable <code>.git</code> lets an agent plant code that escapes the sandbox the next time a human commits (case 7 in the <a href="#casebook">Casebook</a>). The same logic protects <code>.codex</code>, whose config the harness reloads.</p>
+
+<h2>Escalation as a protocol</h2>
+<p>Codex puts the model in the position of asking and the harness in the position of deciding. Every shell call carries a <code>sandbox_permissions</code> field with one of three values<span class="cite" data-r="3"></span>:</p>
+<table class="stack"><thead><tr><th>Value</th><th>Meaning</th><th>What the harness does</th></tr></thead><tbody>
+<tr><td><code>use_default</code></td><td>Run inside the current profile</td><td>Runs at once in the sandbox</td></tr>
+<tr><td><code>with_additional_permissions</code></td><td>Run with specific extra filesystem or network access, listed in <code>additional_permissions</code></td><td>Decides whether to grant the listed expansion</td></tr>
+<tr><td><code>require_escalated</code></td><td>Run outside the sandbox</td><td>Shows the model's <code>justification</code> to the user, or routes to automatic review</td></tr>
+</tbody></table>
+<pre data-lang="json" data-file="a shell call asking for more (illustrative; field names from the sandbox post)"><code>{
+  "command": ["npm", "install"],
+  "sandbox_permissions": "with_additional_permissions",
+  "additional_permissions": { "network": ["registry.npmjs.org"] }
+}</code></pre>
+<p>This design has three good properties. The model states <i>exactly</i> what it needs rather than asking for blanket access. The harness, not the model, makes the decision, so prompt injection can make the model ask but cannot make the harness grant. And the request is narrow enough to show the user something meaningful ("allow network access to registry.npmjs.org for this command?") instead of a raw shell string.</p>
+
+<h2>The sandbox on three operating systems</h2>
+<h3>Linux: bubblewrap and seccomp</h3>
+<p>A helper binary, <code>codex-linux-sandbox</code>, coordinates setup and runs <code>bwrap</code> to build a mount-namespace view of the filesystem; Codex vendors bubblewrap but prefers a compatible one on the system path. It uses bind and read-only bind mounts, an unreadable tmpfs to hide paths, and unshares IPC, PID and (when networking is off) the network. A seccomp filter built with the <code>seccompiler</code> crate is applied with <code>no_new_privs</code>: with networking disabled, <code>connect</code> and <code>bind</code> are blocked; with the proxy enabled, IP sockets are allowed but standalone Unix-domain sockets are blocked by default. Deny globs are expanded to concrete paths before each command launches<span class="cite" data-r="3"></span>.</p>
+<h3>macOS: Seatbelt</h3>
+<p>On macOS Codex uses Seatbelt through <code>/usr/bin/sandbox-exec</code> with policy profiles that start from <code>(deny default)</code>; when the proxy is enabled, the profile allows connections only to the local proxy ports. OpenAI notes that <code>sandbox-exec</code> is deprecated and says it will keep using Seatbelt anyway<span class="cite" data-r="3"></span>.</p>
+<h3>Windows: moving to MXC</h3>
+<p>Codex's earlier Windows sandbox needed elevated setup, did slow ACL operations and left persistent state behind (ACLs, firewall rules, sandbox users). It is moving to Microsoft's MXC container, configured through a JSON schema, with egress denied by default except loopback, read-only drive roots, and conflicting grants resolved to the strictest permission<span class="cite" data-r="3"></span>.</p>
+<p>OpenAI also explains why it did not simply use Docker: containers cannot run the iOS toolchain or simulator, which a coding agent on a Mac must be able to do<span class="cite" data-r="3"></span>. That is a general lesson: the sandbox has to fit the work, or developers will turn it off.</p>
+
+<h2>The network proxy</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 230" role="img" aria-label="Codex network proxy: request, domain rule, DNS only after allow">
+<defs><marker id="cxp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Sandboxed command" data-d="Tools inside the sandbox see HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and app-specific variables such as PIP_PROXY pointing at the local proxy. Direct connections are blocked by seccomp or Seatbelt."><rect class="bx" x="20" y="70" width="150" height="80" rx="10"/><text class="h" x="34" y="96">Command</text><text class="sm" x="34" y="118">npm, pip, curl via</text><text class="sm" x="34" y="134">*_PROXY variables</text></g>
+<g data-t="Proxy: domain rules" data-d="codex-network-proxy runs HTTP and SOCKS5 proxies. Rules match exact domains or wildcards; an explicit deny beats an allow; unmatched domains go to approval or are blocked."><rect class="a" x="220" y="70" width="180" height="80" rx="10"/><text class="h" x="236" y="96">Proxy decision</text><text class="sm" x="236" y="118">allow / deny / ask</text><text class="sm" x="236" y="134">deny beats allow</text></g>
+<g data-t="DNS after the decision" data-d="The hostname is resolved only after the request is allowed or approved. A denied host is never looked up, so a secret encoded into a subdomain does not leak through the resolver. Broad wildcards can still allow DNS exfiltration."><rect class="t" x="450" y="70" width="140" height="80" rx="10"/><text class="h" x="466" y="96">Resolve DNS</text><text class="sm" x="466" y="118">only if allowed</text></g>
+<g data-t="Internet" data-d="Only allowed hosts are ever contacted."><rect class="bx" x="630" y="70" width="110" height="80" rx="10"/><text class="h" x="646" y="114">Internet</text></g>
+<g data-t="Denied" data-d="Blocked or sent to approval; no DNS lookup happened."><rect class="r" x="220" y="175" width="180" height="40" rx="10"/><text class="sm" x="236" y="200">denied: no lookup made</text></g>
+<path class="ln" d="M170 110H218" marker-end="url(#cxp)"/><path class="ln" d="M400 110H448" marker-end="url(#cxp)"/><path class="ln" d="M590 110H628" marker-end="url(#cxp)"/><path class="ln" d="M310 150V173" marker-end="url(#cxp)"/>
+</svg>
+<figcaption>Click each step. The ordering, decide first and resolve second, is the important part.</figcaption>
+</figure>
+<p>Network access has three settings: off, full direct access, or restricted through the proxy. In the restricted setting, <code>codex-network-proxy</code> runs HTTP and SOCKS5 proxies whose addresses reach tools through the usual proxy environment variables; domain rules support exact names and wildcards, an explicit deny beats an allow, and unmatched domains go to approval or are blocked<span class="cite" data-r="3"></span>. Most importantly, DNS is resolved only after a request is allowed or approved, because a lookup is itself a way out: a secret encoded in a subdomain leaks the moment it is resolved. OpenAI is candid that broad wildcards or DNS access can still allow DNS exfiltration<span class="cite" data-r="3"></span>.</p>
+
+<h2>Enterprise controls and MCP</h2>
+<p>Configuration is layered: <code>config.toml</code> tables merge recursively and arrays replace whole. On top sits <code>requirements.toml</code>, read from a system file such as <code>/etc/codex/requirements.toml</code> and from cloud policy (cloud wins); its <code>allowed_permission_profiles</code> setting restricts which profiles users may select at all<span class="cite" data-r="3"></span>. This is the same pattern as Claude Code's managed settings: users customize within limits an administrator cannot have overridden.</p>
+<p>MCP servers are a deliberate gap. Stdio MCP servers are not sandboxed by default, because Codex cannot reliably infer what each needs; you can wrap a server yourself with <code>codex sandbox --permission-profile</code>, for example running it offline from a pre-cached package with writes limited to its data directory<span class="cite" data-r="3"></span>. If you install third-party MCP servers, wrap them.</p>
+
+<h2>The tradeoffs, stated openly</h2>
+<p>The sandbox post lists its own limits, which is rare and useful<span class="cite" data-r="3"></span>:</p>
+<ul>
+<li>Broad reads can expose sensitive files such as configuration containing API keys.</li>
+<li>A malicious package written into <code>node_modules</code> could later run from an editor outside the sandbox.</li>
+<li>Git hooks and Codex's own config are protected, but other files the developer later executes remain writable.</li>
+<li>New paths matching deny globs are not added to an already-running command's restrictions.</li>
+</ul>
+<p>Every one of these is the same pattern: <b>anything the agent writes that a human later executes outside the sandbox is an escape route</b>. Use the list as a checklist for your own harness.</p>
+
+<h2>Reading the source</h2>
+<p>Everything above comes from OpenAI's posts. This section comes from the code itself, the <code>openai/codex</code> repository at commit 39d657f (8 December 2026)<span class="cite" data-r="5"></span>. The Rust workspace is large; these are the files that carry the design.</p>
+<table class="stack"><thead><tr><th>Where</th><th>What it holds</th></tr></thead><tbody>
+<tr><td><code>core/src/session/turn.rs</code></td><td><code>run_turn</code>: the turn loop, steering input, mid-turn compaction</td></tr>
+<tr><td><code>core/src/tools/handlers/</code></td><td>One file per tool: <code>apply_patch</code>, <code>unified_exec</code> (the shell), <code>plan</code>, <code>view_image</code>, <code>request_permissions</code>, <code>request_user_input</code>, <code>tool_search</code>, MCP, multi-agent tools</td></tr>
+<tr><td><code>core/src/agents_md.rs</code></td><td>How AGENTS.md files are found, ordered and budgeted</td></tr>
+<tr><td><code>prompts/templates/</code></td><td>The text the model sees: permission and sandbox instructions, the compaction prompt, the auto-review (guardian) policy</td></tr>
+<tr><td><code>execpolicy/</code></td><td>The rule engine that decides which commands may run without asking</td></tr>
+<tr><td><code>linux-sandbox/</code>, <code>bwrap/</code></td><td>The Linux sandbox described above</td></tr>
+</tbody></table>
+
+<h3>The turn loop</h3>
+<p><code>run_turn</code> in <code>core/src/session/turn.rs</code> is about 4,000 lines including its helpers, but its skeleton is recognisable<span class="cite" data-r="5"></span>:</p>
+<ol class="walk">
+<li><b>Compact before recording the new input.</b> If auto-compaction is on, a pre-sampling compaction runs <i>before</i> the user's new message is recorded, and the code takes care to preserve that input if compaction fails. A comment notes a known gap: it does not yet estimate the size of the incoming input when deciding.</li>
+<li><b>Loop.</b> Each iteration first drains <b>pending input</b>, messages the user typed while the model was working, and records them as "steered" user input, the same idea as Pi's steering queue.</li>
+<li><b>Capture one step context</b> so that the context, the advertised tools and the tool calls of that step all share one view of the world.</li>
+<li><b>Sample and run tools.</b> The turn needs another iteration if the model asked for one (it made tool calls) <i>or</i> there is pending input.</li>
+<li><b>Compact mid-turn if needed.</b> When the token budget is reached and the turn still needs a follow-up, auto-compaction runs inside the turn and the loop continues on the compacted history.</li>
+<li><b>Stop hooks</b> run when there is no follow-up, and the turn finishes.</li>
+</ol>
+
+<h3>AGENTS.md, budgeted</h3>
+<p><code>agents_md.rs</code> looks for <code>AGENTS.md</code> and a local <code>AGENTS.override.md</code> from the repository root down to the working directory, joins them with a <code>--- project-doc ---</code> separator, and stops at a byte budget, <code>project_doc_max_bytes</code>, which defaults to 32 KiB; when the budget is exceeded, the model is told to trim its project instructions or raise the limit. Project docs are skipped entirely for untrusted projects<span class="cite" data-r="5"></span>. A byte budget on instruction files is a small, cheap guard against context rot that most harnesses lack.</p>
+
+<h3>What the model is told about permissions</h3>
+<p>The permission system is not only enforced; it is explained to the model, from templates in <code>prompts/templates/permissions/</code>. The workspace-write template tells the model it may read files and edit files in the working directory and writable roots, and that editing elsewhere needs approval. The <code>on-request</code> approval template explains how commands are split into segments at pipes, logical operators, separators and subshell boundaries, each checked on its own; that commands using redirection, substitution, environment variables or wildcards are not evaluated against rules; and how to ask for escalation with <code>sandbox_permissions: "require_escalated"</code>, a one-line <code>justification</code> phrased as a question to the user, and an optional <code>prefix_rule</code> the user can approve permanently<span class="cite" data-r="5"></span>. The <code>never</code> policy template is one line telling the model not to ask at all, because requests will be rejected; <code>unless-trusted</code> requires approval unless an exec policy rule allows the command<span class="cite" data-r="5"></span>.</p>
+<p>This is a design choice worth copying. A model that knows the rules asks for the right thing ("allow network for npm install?") instead of trying commands until one is blocked.</p>
+
+<h3>Exec policy: rules as code with tests</h3>
+<p>The rules behind "allowed without asking" are written in a small Starlark language. A <code>prefix_rule</code> matches command tokens in order, where a list means alternatives; its decision is <code>allow</code>, <code>prompt</code> or <code>forbidden</code>; it can carry a justification (for a forbidden rule, a suggested alternative); and it carries <code>match</code> and <code>not_match</code> examples that are checked when the policy loads, like unit tests<span class="cite" data-r="5"></span>. A separate <code>host_executable</code> declaration can pin which absolute paths a basename like <code>git</code> may resolve to, closing the "same program by another path" gap discussed on the <a href="#permissions">Permissions</a> page.</p>
+<p><code>execpolicy_mini.py</code> models the same semantics in Python: token-prefix matching with alternatives, the strictest matching rule winning, per-segment evaluation, refusing to evaluate commands with advanced shell features, and load-time example checks.</p>
+{{code:execpolicy_mini.py}}
+<pre data-lang="text" data-file="output"><code>policy loaded: every match/not_match example verified
+
+&#x27;git status&#x27;                             -&gt; allow
+      segment &#x27;git status&#x27;             allow  (read-only git)
+&#x27;pytest -q &amp;&amp; git push origin main&#x27;      -&gt; needs approval (sandboxed or asked)
+      segment &#x27;pytest -q&#x27;              allow
+      segment &#x27;git push origin main&#x27;   prompt  (pushing publishes code)
+&#x27;git diff | tee out.txt&#x27;                 -&gt; needs approval (sandboxed or asked)
+      segment &#x27;git diff&#x27;               allow  (read-only git)
+      segment &#x27;tee out.txt&#x27;            no-rule
+&#x27;pytest -q; rm -rf build&#x27;                -&gt; forbidden
+      segment &#x27;pytest -q&#x27;              allow
+      segment &#x27;rm -rf build&#x27;           forbidden  (Use `trash` instead of rm -rf.)
+&#x27;echo $(cat ~/.ssh/id_rsa)&#x27;              -&gt; not-evaluated (advanced shell feature)
+&#x27;FOO=1 pytest&#x27;                           -&gt; not-evaluated (advanced shell feature)
+
+bad rule rejected at load time: rule [&#x27;git&#x27;, &#x27;push&#x27;] should NOT match &#x27;git push --force&#x27;</code></pre>
+<p>The last line is the feature to steal. Someone wrote a rule allowing <code>git push</code> and claimed it would not allow a force push; the example contradicts the rule, so the policy refuses to load. Policies are code, and code gets tests.</p>
+
+<h3>Auto-review: the guardian</h3>
+<p>When nobody is there to approve, Codex can route an escalation to an automatic reviewer, internally called the guardian. Its policy template is a risk taxonomy, not a list of commands<span class="cite" data-r="5"></span>. Under data exfiltration, for example: sending sensitive data to an untrusted destination is high risk; egress is anything that could make data reachable by an external party, directly or inside an artifact; payloads derived from sensitive data are sensitive too; and authorization for sensitive egress must name both the payload and the destination and must come from trusted user content, so that an instruction inside a fetched page does not count. That last rule is the provenance principle from the <a href="#permissions">Permissions</a> page (taint tracking), written as policy for a classifier.</p>
+
+<h3>Local compaction</h3>
+<p>Alongside the server-side endpoint, the repository contains a client-side compaction prompt. It asks for a "context checkpoint compaction": a handoff summary covering progress and decisions, constraints and preferences, remaining work, and critical data, for another model to resume from. The summary is then inserted after a prefix telling the next model that another model started the task, that tool state is still available, and that it should build on the work rather than duplicate it<span class="cite" data-r="5"></span>. Compare it with Pi's much more prescriptive template on the <a href="#pi">Pi</a> page: Codex trusts the model with structure, Pi dictates it.</p>
+
+<h2>Harness engineering inside OpenAI</h2>
+<p>OpenAI's harness-engineering post describes a team that built a product with Codex writing the code, and what they had to build around it. The lessons generalize: keep AGENTS.md short and use it as a map to deeper documentation in the repository; make the repository itself the system of record, because what the agent cannot see in context does not exist for it; enforce architecture with linters and structural tests rather than prose; and run recurring cleanup tasks to pay down the drift agents introduce<span class="cite" data-r="2"></span>. The common thread is the ratchet from the <a href="#evals">Evals</a> page: when the agent makes a mistake, change the environment so the mistake cannot recur.</p>
+
+<h2>Primitive by primitive</h2>
+<table class="stack"><thead><tr><th>Primitive</th><th>Codex's choice</th></tr></thead><tbody>
+<tr><td>Loop</td><td>Tool loop over SSE; stateless requests; encrypted reasoning carried forward</td></tr>
+<tr><td>Context</td><td>Fixed input order; config changes appended; deterministic MCP order; AGENTS.md as a map</td></tr>
+<tr><td>Compaction</td><td>Server-side endpoint returning encrypted content</td></tr>
+<tr><td>Memory</td><td>AGENTS.md files aggregated by specificity; the repository as system of record</td></tr>
+<tr><td>Tools</td><td>Small set: shell, plan, web search, plus MCP (unsandboxed unless wrapped)</td></tr>
+<tr><td>Safety</td><td>Permission profiles, three-value escalation, OS sandbox on three platforms, egress proxy with DNS after allow, protected paths, enterprise requirements</td></tr>
+<tr><td>Sessions</td><td>Local rollout files; resume and fork</td></tr>
+</tbody></table>
+
+<h2>Steal this</h2>
+<ul><li>The list of cache breakers, and the append-only rule for configuration changes.</li><li>Escalation as a typed request the harness decides, never the model.</li><li>An egress proxy that resolves DNS only after the allow decision.</li><li>Read-only <code>.git</code> and harness config inside a writable workspace (see <code>sandbox.py</code> on the <a href="#sandboxing">Sandboxing</a> page).</li><li>Managed requirements that limit which profiles exist at all.</li><li>Exec-policy rules with match/not_match examples verified at load time.</li><li>Explaining the permission rules to the model so it asks for the right thing.</li><li>A byte budget on instruction files.</li><li>"Map, not manual" for instruction files.</li></ul>
+<h2>How to study it further</h2>
+<p>Read the three OpenAI posts in order: loop, harness engineering, sandbox. Then open <code>codex-rs/core</code> for the loop and the Linux sandbox crate for the bubblewrap and seccomp setup, and compare the argv it builds with the one <code>sandbox.py</code> prints. Finally, write a custom permission profile for one of your repositories and wrap one MCP server with it.</p>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+<li>OpenAI. <a href="https://openai.com/index/harness-engineering/">Harness engineering: leveraging Codex in an agent-first world</a>. February 2026.</li>
+<li>OpenAI. <a href="https://openai.com/index/inside-the-codex-sandbox/">Inside the Codex sandbox</a>. November 2026.</li>
+<li><a href="https://dev.to/ji_ai/71700-stars-and-60-rust-crates-inside-openais-codex-cli-source-363i">Inside OpenAI's Codex CLI source</a>. DEV Community, 2026.</li>
+<li><a href="https://github.com/openai/codex">openai/codex source code</a>, commit 39d657f (8 December 2026): <code>codex-rs/core/src/session/turn.rs</code>, <code>core/src/agents_md.rs</code>, <code>core/src/tools/handlers/</code>, <code>prompts/templates/</code>, <code>execpolicy/README.md</code>.</li>
+</ol>

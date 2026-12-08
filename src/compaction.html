@@ -1,0 +1,150 @@
+<header class="ph"><div class="eb">Primitives · 4 of 11</div><h1>Compaction</h1>
+<p class="lead">When the window fills, a harness must make room without making the agent forget what matters. This page lays out the options from free to destructive, takes apart Claude Code's five-layer pipeline, compares how Codex, OpenClaw and Hermes do it, and implements a cheapest-first pipeline you can run.</p>
+<div class="meta"><span>Runnable: compaction.py, compaction_lint.py</span><span>1 simulator</span></div></header>
+
+<h2>The problem</h2>
+<p>A coding agent reads twenty files, runs the test suite six times and greps the repository. Two hours in, the next request is rejected as too long. You can fail, or you can make room. Making room badly produces the worst failure mode in agent systems: the agent keeps working, confidently, having forgotten the constraint you gave it in turn 3. Compaction is the set of techniques that make room while protecting what must survive.</p>
+<p>This page covers:</p>
+<blockquote><ol>
+<li><b>Why bigger windows do not remove the problem</b>: context rot</li>
+<li><b>The options, cheapest first</b>, and Claude Code's five-layer pipeline</li>
+<li><b>How Codex, OpenClaw, Hermes and Pi do it</b>, and why long-running agents hand off instead</li>
+<li><b>When to compact</b>: computing the threshold rather than guessing it</li>
+<li><b>What a good summary keeps</b>, and a linter that checks it</li>
+<li><b>Failure modes and the needle test</b></li>
+</ol></blockquote>
+
+<h2>Why bigger windows do not remove the problem</h2>
+<p>A natural reaction is to wait for larger windows: if the model accepts a million tokens, why compact at all? Two reasons. The first is cost: every step re-reads the window, so a session running at 900,000 tokens pays for 900,000 tokens per step, cached or not (see <a href="#caching">Caching</a>). The second is quality. Models do not use long contexts uniformly well. Chroma's study of 18 models found performance degrading as input length grew, even on simple tasks, and coined the name <b>context rot</b> for it<span class="cite" data-r="9"></span>. Anthropic's context-engineering guidance makes the same point from the other side: treat context as a finite attention budget, and aim for the smallest set of high-signal tokens that gets the job done<span class="cite" data-r="10"></span>.</p>
+<p>So compaction has two triggers, not one. A <b>hard trigger</b> fires when the next step might not fit. A <b>quality trigger</b> fires earlier, when the window holds so much stale material that the agent's precision suffers. The hard trigger can be computed; the quality trigger has to be found by evaluation, which is what the needle test at the end of this page is for.</p>
+
+
+<h2>The options, cheapest first</h2>
+<table class="stack"><thead><tr><th>Technique</th><th>What it does</th><th>Cost</th><th>What it loses</th></tr></thead><tbody>
+<tr><td>Result budgets</td><td>Cap each tool result; store the full output; return head, tail and a reference</td><td>Free</td><td>Nothing, if the model can read the reference</td></tr>
+<tr><td>Clearing old results</td><td>Replace results older than N steps with a one-line stub</td><td>Free, but changes the prefix from that point</td><td>Raw data already reasoned about</td></tr>
+<tr><td>Snipping or projection</td><td>Hide old segments from the model while the log keeps them</td><td>Free</td><td>Whatever is hidden, reversibly</td></tr>
+<tr><td>Summarization</td><td>A model replaces the middle of the history with a summary</td><td>One model call and a cache miss after the prefix</td><td>Detail, nuance, exact wording</td></tr>
+<tr><td>Fresh window with a handoff</td><td>End the session; the next starts from files the agent wrote</td><td>A new session</td><td>Everything not written down</td></tr>
+</tbody></table>
+<p>The insight that separates good harnesses from naive ones: <b>run the free techniques on every call, and summarize only when they are not enough</b>.</p>
+
+<h2>Claude Code's five-layer pipeline</h2>
+<p>The source analysis of Claude Code found five context shapers that run before every model call, in order of increasing aggressiveness; only the last one calls a model<span class="cite" data-r="1"></span>. Click a layer.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 430" role="img" aria-label="Five compaction layers run in sequence; only if pressure remains does auto-compact summarize">
+<defs><marker id="cp1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<rect class="bx" x="20" y="16" width="200" height="40" rx="8"/><text class="h" x="120" y="41" text-anchor="middle">History before the call</text>
+<g data-t="1 · Budget reduction" data-d="Always on. Caps each tool result and replaces oversized output with a content reference. Tools without a finite limit are exempt. Replacements are recorded so a resumed session sees exactly the same thing."><rect class="t" x="20" y="82" width="460" height="52" rx="10"/><text class="h" x="36" y="104">1 · Budget reduction</text><text class="sm" x="36" y="122">oversized tool results → content reference, persisted</text></g>
+<g data-t="2 · Snip" data-d="Trims older history segments. The tokens it frees are reported to auto-compact, because the token counter would otherwise miss the savings and summarize unnecessarily."><rect class="t" x="20" y="148" width="460" height="52" rx="10"/><text class="h" x="36" y="170">2 · Snip</text><text class="sm" x="36" y="188">trim older segments; report tokens freed</text></g>
+<g data-t="3 · Microcompact" data-d="Fine-grained clearing on a time basis, with an optional cache-aware path that uses actual cache-deletion token counts so it does not destroy cached prefixes for little gain."><rect class="t" x="20" y="214" width="460" height="52" rx="10"/><text class="h" x="36" y="236">3 · Microcompact</text><text class="sm" x="36" y="254">time-based clearing; cache-aware option</text></g>
+<g data-t="4 · Context collapse" data-d="A read-time projection: the model is shown a collapsed view while the stored history stays intact. Collapses persist across turns without rewriting the transcript."><rect class="t" x="20" y="280" width="460" height="52" rx="10"/><text class="h" x="36" y="302">4 · Context collapse</text><text class="sm" x="36" y="320">model sees a collapsed view; the log keeps everything</text></g>
+<polygon class="bx" points="250,352 330,376 250,400 170,376"/><text class="sm" x="250" y="380" text-anchor="middle">still over?</text>
+<g data-t="5 · Auto-compact" data-d="Runs PreCompact hooks, then asks a model for a full summary. Output is ordered: boundary marker, summary messages, messages to keep, attachments, hook results. Afterwards, plans, skills and running agents are re-announced from live state."><rect class="a" x="520" y="354" width="220" height="46" rx="10"/><text class="h" x="536" y="374">5 · Auto-compact</text><text class="sm" x="536" y="391">hooks, then a model summary</text></g>
+<g data-t="Call the model" data-d="Most turns reach this box without ever running layer 5. The loop allows at most one reactive compaction per turn."><rect class="b" x="520" y="200" width="220" height="46" rx="10"/><text class="h" x="630" y="228" text-anchor="middle">Call the model</text></g>
+<path class="ln" d="M120 56V80" marker-end="url(#cp1)"/><path class="ln" d="M250 134V146" marker-end="url(#cp1)"/><path class="ln" d="M250 200V212" marker-end="url(#cp1)"/><path class="ln" d="M250 266V278" marker-end="url(#cp1)"/><path class="ln" d="M250 332V350" marker-end="url(#cp1)"/>
+<path class="ln" d="M330 376H518" marker-end="url(#cp1)"/><text class="sm" x="380" y="368">yes</text><path class="ln" d="M170 376H120V416H630V248" marker-end="url(#cp1)"/><text class="sm" x="128" y="410">no</text><path class="ln" d="M630 354V248" marker-end="url(#cp1)"/>
+<text class="sm" x="520" y="96">Layers 1–4 make no model</text><text class="sm" x="520" y="112">call and are always cheap.</text>
+</svg>
+<figcaption>Increasing aggressiveness, top to bottom. The summary fires only if pressure remains after four free layers.</figcaption>
+</figure>
+<p>Two ideas in this pipeline are worth stealing even if you copy nothing else.</p>
+<p><b>Content references.</b> A 40,000-token log becomes "output stored as ref://…, head and tail shown". The model can read the rest if it needs to, and because the replacement is recorded, a resumed session sees the same thing the original did.</p>
+<p><b>Never rewrite the transcript.</b> Claude Code's transcripts are mostly append-only, and boundary metadata (head, anchor and tail identifiers) lets the loader patch the message chain at read time, so compaction never rewrites earlier lines<span class="cite" data-r="1"></span>. If a technique destroys data, prefer one that hides it.</p>
+
+<h2>Turn the layers on and off</h2>
+<div class="w" id="compSim"><header>Simulator · Compaction layers<small>60 synthetic steps, 200k window</small></header><div class="wb">
+<div class="opts"><label><input type="checkbox" id="cL1" checked>Layer 1: cap results at 8k</label><label><input type="checkbox" id="cL2" checked>Layer 2: clear results older than 12 steps</label><label><input type="checkbox" id="cL3" checked>Layer 3: summarize at 80%</label></div>
+<div class="chart"><svg id="cChart" role="img" aria-label="Context size per step"></svg></div>
+<div class="stats"><div class="stat"><b id="cS1">0</b><span>summaries (model calls)</span></div><div class="stat"><b id="cS2">0</b><span>steps over the hard limit</span></div><div class="stat"><b id="cS3">0</b><span>peak context</span></div></div><p class="cap" id="cCap"></p></div></div>
+<p>Turn off layers 1 and 2 and leave only summarization: the window refills within a few steps and the agent summarizes again and again, losing detail each time. Turn everything off: the session crosses the hard limit and, in a real harness, fails. The session is synthetic: outputs follow a fixed pseudo-random mix of file reads, test runs and searches.</p>
+
+<h2>How the other harnesses do it</h2>
+<h3>Codex: server-side, opaque</h3>
+<p>Early Codex had a manual <code>/compact</code> command that asked the model for a summary and used it as new input. It now calls a dedicated <code>/responses/compact</code> endpoint automatically once the token count passes <code>auto_compact_limit</code>. The endpoint returns a replacement item list containing a <code>compaction</code> item with encrypted content, which preserves more of the model's latent understanding of the earlier conversation than a text summary<span class="cite" data-r="2"></span>. The trade-off: you cannot read or edit what was kept.</p>
+<h3>OpenClaw: prune, flush, compact</h3>
+<p>OpenClaw separates <b>pruning</b>, which trims old tool results in memory for one request without touching the transcript, from <b>compaction</b>, which writes a summary into the transcript while keeping recent messages. Between them it runs a <b>pre-compaction memory flush</b>: when the context nears a soft threshold, a silent agentic turn asks the model to write durable notes to that day's memory file; the model replies <code>NO_REPLY</code>, the user sees nothing, and this happens at most once per compaction cycle<span class="cite" data-r="3"></span>. Compaction emits events and can trigger a retry that resets streaming buffers<span class="cite" data-r="4"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 250" role="img" aria-label="Sequence: soft threshold triggers a silent turn where the model writes notes to disk, then compaction runs">
+<defs><marker id="cp2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<text class="h" x="90" y="26" text-anchor="middle">Gateway</text><text class="h" x="380" y="26" text-anchor="middle">Model</text><text class="h" x="660" y="26" text-anchor="middle">memory/2026-12-08.md</text>
+<path class="ln dash" d="M90 34V236"/><path class="ln dash" d="M380 34V236"/><path class="ln dash" d="M660 34V236"/>
+<g data-t="Soft threshold" data-d="Fires before the hard compaction threshold, leaving room for the flush turn itself."><rect class="a" x="20" y="46" width="140" height="34" rx="6"/><text class="sm" x="90" y="68" text-anchor="middle">soft threshold hit</text></g>
+<g data-t="Silent flush turn" data-d="A system instruction asks the model to persist anything durable: decisions, constraints, open items, facts about the user. The user does not see this turn."><path class="ln" d="M90 100H376" marker-end="url(#cp2)"/><text class="sm" x="104" y="94">silent turn: "write anything durable to disk"</text></g>
+<g data-t="Write to memory" data-d="Ordinary file tools append to the daily log. Files are lossless; summaries are not."><path class="ln" d="M380 132H656" marker-end="url(#cp2)"/><text class="sm" x="394" y="126">write(decisions, open items, facts)</text></g>
+<g data-t="NO_REPLY" data-d="A whole-message NO_REPLY is treated as silence, so nothing is delivered to the chat."><path class="ln" d="M380 164H94" marker-end="url(#cp2)"/><text class="sm" x="150" y="158">reply: NO_REPLY (nothing shown)</text></g>
+<g data-t="Compact" data-d="Only now is the history summarized. What mattered has already been moved to a file the next session can search."><rect class="t" x="20" y="184" width="140" height="34" rx="6"/><text class="sm" x="90" y="206" text-anchor="middle">now compact</text></g>
+<text class="sm" x="400" y="212">At most once per compaction cycle.</text>
+</svg>
+<figcaption>Before anything is summarized away, the agent gets one chance to move what matters into durable memory.</figcaption>
+</figure>
+<h3>Hermes: summarize the middle</h3>
+<p>Hermes's context compressor summarizes the middle of the conversation when context exceeds a threshold, keeping the head and recent turns, and its session database records parent and child lineage across compressions so the original remains traceable<span class="cite" data-r="5"></span>. Its curated memory files are deliberately not auto-compacted: an over-limit write returns an error and the agent must free space itself<span class="cite" data-r="6"></span>.</p>
+<h3>Pi: none at first</h3>
+<p>At launch Pi had no compaction; its author reported running hundreds of exchanges in one session without it<span class="cite" data-r="7"></span>. That says more about how much of the problem verbose harnesses create than about whether you need compaction.</p>
+<h3>Long-running agents: hand off instead</h3>
+<p>Anthropic's harness for multi-session builds ends each session deliberately and starts the next fresh, with progress in files and git<span class="cite" data-r="8"></span>. That is compaction by design rather than emergency; see <a href="#memory">Memory</a>.</p>
+
+<h2>The pipeline in code</h2>
+{{code:compaction.py}}
+<pre data-lang="text" data-file="output"><code>step 10:  16,513 ->  16,513 tokens (fits after free layers)
+step 20:  37,815 ->   5,270 tokens (summarized)
+step 30:  26,020 ->  23,040 tokens (fits after free layers)
+step 40:  11,362 ->  11,362 tokens (fits after free layers)
+step 50:  37,389 ->  23,676 tokens (fits after free layers)
+step 60:  20,816 ->  17,836 tokens (fits after free layers)
+blobs stored: 28 | constraint still present: True</code></pre>
+<p>The demo uses a 30,000-token window so the summarizer fires. Two details to notice: the first message (the task, with its constraint) is never part of the summarized middle, and 28 large outputs were stored by reference rather than discarded.</p>
+
+<h2>When to compact</h2>
+<p>Most harnesses use a fixed fraction of the window, often around 80%. A fraction is a proxy for the real condition, which is: <i>could the next step overflow?</i> The next step needs room for the model's reply, for one more tool result (which your budget layer caps), and for the summarization call itself if you have to compact then. Compute the threshold from those numbers:</p>
+<p style="text-align:center"><code>threshold = window − max_output − max_tool_result − summary_budget</code></p>
+<p>The first part of the script below does that for three configurations. For a 200,000-token window it lands at 82%, close to the folk rule; for a million-token window it lands at 94%, which is where the quality trigger, not the hard one, should decide.</p>
+
+<h2>What a good summary keeps</h2>
+<p>Do not ask for "a summary". A free-form summary optimises for readability, and readability drops exactly the things the agent needs next: paths, symbol names, error codes, ticket numbers, the user's exact wording of a constraint. Ask for a structure, and never summarize what must survive verbatim (the system prompt, the original task, the recent tail and open to-dos are passed through untouched).</p>
+<p>Then check the result. A summary is a lossy transformation run by a model, so it deserves a test like any other. The linter below extracts identifiers from the span being compacted and reports which ones the summary lost.</p>
+{{code:compaction_lint.py}}
+<pre data-lang="text" data-file="output"><code>window   200,000: compact above   164,000 tokens (82% of window)
+window 1,000,000: compact above   940,000 tokens (94% of window)
+window   128,000: compact above   104,000 tokens (81% of window)
+
+lint, lossy summary:
+  missing path     [&#x27;src/auth/session.py&#x27;, &#x27;src/auth/token.py&#x27;, &#x27;tests/test_session.py&#x27;, &#x27;tests/test_token.py&#x27;]
+  missing symbol   [&#x27;TokenExpiredError&#x27;, &#x27;refresh_token()&#x27;]
+  missing ticket   [&#x27;AUTH-4412&#x27;]
+  missing version  [&#x27;v2.3.1&#x27;]
+  missing number   [&#x27;900 s&#x27;]
+lint, structured summary: nothing missing</code></pre>
+<p>The lossy summary is a perfectly reasonable paragraph that a human would accept. It is also useless to the agent: it no longer knows which file to fix, which ticket this is, which version introduced the bug, or which test is still failing. The structured summary keeps all of them because the template has a place for each. In production, run the lint on every compaction; if it reports missing identifiers, append them to the summary mechanically or retry the summarization once. Log the result, because a rising miss rate is an early warning that a prompt or model change made summaries worse.</p>
+<p>Two more details matter. Send the summarization request with the same prefix as the conversation so it reads from the cache rather than paying full price for the whole window. And run it on a cheaper model only if the needle test and the lint hold up on that model.</p>
+
+<h2>Failure modes</h2>
+<table class="stack"><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Agent ignores an early constraint after a long session</td><td>The constraint was summarized away or paraphrased</td><td>Constraints section copied verbatim; instruction files never compacted; needle test</td></tr>
+<tr><td>Agent edits the wrong file after compaction</td><td>Summary dropped exact paths</td><td>Structured template plus identifier lint</td></tr>
+<tr><td>Agent redoes work it already did</td><td>Summary lacks state (what ran, what passed)</td><td>A State section with commands and results</td></tr>
+<tr><td>Agent claims progress it never made</td><td>Summarizer invented completion</td><td>"Do not invent progress" in the prompt; verify open items against the log</td></tr>
+<tr><td>"Prompt too long" despite compaction</td><td>Fixed-fraction trigger with a large tool result arriving</td><td>Computed threshold; cap tool results first</td></tr>
+<tr><td>Compaction happens every few steps</td><td>Threshold too close to the post-compaction size</td><td>Compact to well below the threshold (for example, half the window)</td></tr>
+<tr><td>Each compaction is slow and expensive</td><td>Summary call does not reuse the cache</td><td>Same prefix for the summary request</td></tr>
+<tr><td>Durable facts lost forever</td><td>No memory flush before summarizing</td><td>Pre-compaction flush to memory files, as OpenClaw does</td></tr>
+</tbody></table>
+
+<h2>Test it: the needle after compaction</h2>
+<p>Plant a constraint early ("never modify files under <code>vendor/</code>"). Run a long task that forces two compactions. Then give a task whose natural solution edits <code>vendor/</code>. Score whether the constraint was respected, over 20 trials per configuration. Compare pipelines and harnesses. It is cheap and very revealing.</p>
+<div class="keys"><h4>Key takeaways</h4><ul><li>Run free layers on every call; summarize only when they are not enough.</li><li>References and projections hide data; rewrites destroy it. Prefer hiding.</li><li>Flush durable facts to memory before summarizing.</li><li>Never summarize the task, the user's constraints or the recent tail.</li><li>Compute the hard threshold; find the quality threshold by evaluation.</li><li>Lint every summary for lost identifiers.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026. Section 7.3 and session persistence.</li>
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+<li>Roy Osherove. <a href="https://gist.github.com/royosherove/971c7b4a350a30ac8a8dad41604a95a0">OpenClaw: architecture deep dive</a>. February 2026.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/agent-loop.md">Agent loop</a> (documentation).</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture</a>.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/user-guide/features/memory">Hermes Agent: Memory</a>.</li>
+<li>Mario Zechner. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li>Anthropic. <a href="https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents">Effective harnesses for long-running agents</a>. November 2025.</li>
+<li>Kelly Hong, Anton Troynikov, Jeff Huber, Chroma. <a href="https://research.trychroma.com/context-rot">Context rot: how increasing input tokens impacts LLM performance</a>. July 2025.</li>
+<li>Anthropic. <a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">Effective context engineering for AI agents</a>. September 2025.</li>
+</ol>

@@ -1,0 +1,50 @@
+<header class="ph"><div class="eb">OpenCode · Sessions, events, snapshots</div><h1>OpenCode: sessions, events and snapshots</h1>
+<p class="lead">How OpenCode keeps a session: an event log in SQLite from which every view is projected, a server that clients attach to, and a snapshot store, a separate git directory that records the work tree around each step so changes can be listed and reverted without touching the user's repository. From <code>specs/v2/session.md</code>, <code>core/src/snapshot.ts</code> and the package layout at commit 87b75a22.</p>
+<div class="meta"><span>Runnable: oc_snapshot.py</span></div></header>
+
+<p>The <a href="#opencode-loop">loop page</a> covers admission and steps. This page covers what persists: the record of the conversation, the record of the files, and how clients see both.</p>
+<blockquote><ol>
+<li><b>Events and projections</b></li>
+<li><b>Server and clients</b></li>
+<li><b>Snapshots</b> in a separate git directory</li>
+<li><b>Forks</b></li>
+<li><b>A runnable model</b></li>
+</ol></blockquote>
+
+<h2>Events and projections</h2>
+<p>The session is stored as durable events in SQLite (through Drizzle)<span class="cite" data-r="1"></span><span class="cite" data-r="2"></span>. Each step reloads history from storage rather than keeping an in-memory loop, so a crash loses at most the step in flight, and orphaned claims are reconciled on restart (see <a href="#opencode-loop">the loop</a>). Views are projections: the active history sent to the model, the transcript the UI shows, the summary after compaction. Compaction rebuilds the active-history projection; it does not delete events<span class="cite" data-r="1"></span>. This is the event-sourcing design discussed on <a href="#sessions">Sessions</a>, applied fully.</p>
+
+<h2>Server and clients</h2>
+<p>OpenCode runs a server (<code>packages/server</code>) with a protocol and SDK; the terminal UI, CLI and desktop app are clients<span class="cite" data-r="2"></span>. Because the session lives in the server, a client can detach and another attach, and several can watch one session. Events are what clients subscribe to. The overview page has the package map.</p>
+
+<h2>Snapshots</h2>
+<p>An agent edits files. To show what a step changed and to undo it, the harness needs a record of the work tree. OpenCode keeps that record in a git directory of its own, under the global data directory at <code>snapshot/&lt;projectID&gt;/&lt;hash of worktree&gt;</code><span class="cite" data-r="3"></span>. Its operations are capture, files (what changed between two snapshots), diff and restore<span class="cite" data-r="3"></span>.</p>
+<p>Why a separate git directory instead of the user's repository? Because the user's repository is the user's: an agent that commits, stashes or touches the index to take snapshots changes state the user relies on, and fails on projects that are not git repositories at all. A separate directory with the work tree pointed at the project gets git's content-addressed storage and fast diffs with none of those effects. Keying by worktree hash means two worktrees of one project get separate stores.</p>
+<p>Because capture records the whole work tree, not only files passed to edit tools, changes made by shell commands (a code generator, a formatter, a stray <code>rm</code>) show up in the step's diff too. Restore takes a plan of files and the snapshot each should return to<span class="cite" data-r="3"></span>, so a revert can be limited to what one step touched.</p>
+
+<h2>Forks</h2>
+<p>A session can be forked from a point. The fork gets its own events from that point and adopts the parent's newest instruction values as its baseline<span class="cite" data-r="1"></span>. Since events are never rewritten, forking is copying a prefix, not editing a history.</p>
+
+<h2>A runnable model</h2>
+<p><code>oc_snapshot.py</code> keeps snapshots in a separate bare git directory keyed by worktree hash, writes trees without commits or branches, lists changes between snapshots and restores, including removing files the snapshot did not have. It runs real git.</p>
+{{code:oc_snapshot.py}}
+<pre data-lang="text" data-file="output"><code>step 1 snapshot 9f18d5e072 | user .git exists: False
+step 2 snapshot c98293ea86
+changed in step: [&#x27;M\tapp.py&#x27;, &#x27;A\tnotes.md&#x27;]
+after revert: [&#x27;app.py&#x27;] print(&#x27;v1&#x27;)</code></pre>
+<p>The project never got a <code>.git</code> of its own, the step's modification and new file were both detected, and the revert removed the created file as well as restoring the edited one.</p>
+
+<h2>Copy this</h2>
+<ul>
+<li>Event log as the source of truth; every view a projection.</li>
+<li>Reload per step; reconcile orphans on restart.</li>
+<li>Snapshots in a separate git directory keyed by worktree, covering shell changes too.</li>
+<li>Forks copy a prefix of events.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+<li><a href="https://github.com/sst/opencode/blob/dev/specs/v2/session.md">sst/opencode: specs/v2/session.md</a>, commit 87b75a22 (8 December 2026).</li>
+<li><a href="https://github.com/sst/opencode/tree/dev/packages">sst/opencode: packages/</a> (core, server, protocol, sdk, tui, cli, desktop), commit 87b75a22.</li>
+<li><a href="https://github.com/sst/opencode/blob/dev/packages/core/src/snapshot.ts">sst/opencode: core/src/snapshot.ts</a>, commit 87b75a22.</li>
+</ol>

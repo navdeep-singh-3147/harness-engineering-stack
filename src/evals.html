@@ -1,0 +1,297 @@
+<header class="ph"><div class="eb">Primitives · 11 of 11</div><h1>Observability and evals</h1>
+<p class="lead">How you know a harness change helped. What to record on every run, the three kinds of graders and when each one lies to you, why pass@k and pass^k answer different questions, the statistics you cannot skip, the traps in public benchmarks, and the ratchet habit that makes a harness a little better every week.</p>
+<div class="meta"><span>Runnable: eval_toolkit.py, eval_stats.py</span><span>1 simulator</span></div></header>
+
+<p>Every other page in these docs proposes a design choice: compact this way, cache that way, sandbox like this. Each one is a hypothesis. This page is about how you test those hypotheses, and it is the page that decides whether everything else is engineering or opinion.</p>
+<p>Here is the situation evals exist for. You change the compaction threshold from 80% to 70% of the window. A teammate says the agent "feels dumber" since Tuesday. Another says it "feels faster". Without evals that is an argument; with them it is a number with an interval around it. And when the number does drop, traces tell you which step went wrong and why. Treat the two as one system: the session log you already keep is your trace, and an eval run is just a set of traces with scores attached.</p>
+<p>This page covers:</p>
+<blockquote><ol>
+<li><b>The vocabulary</b>: task, trial, grader, transcript, outcome, and the two different things both called a "harness"</li>
+<li><b>The eval cycle</b>: the loop you run every time you change something</li>
+<li><b>What to record</b> so that failures are debuggable</li>
+<li><b>Graders</b>: code, model and human, with where each one breaks</li>
+<li><b>Non-determinism</b>: pass@k, pass^k, and the statistics of noisy runs</li>
+<li><b>Evals specific to harnesses</b>: compaction, caching, safety and crash recovery</li>
+<li><b>Reading public benchmarks</b> without being fooled</li>
+<li><b>Building your suite</b>, the pitfalls, and the ratchet</li>
+</ol></blockquote>
+
+<h2>The vocabulary</h2>
+<p>Anthropic's guide to agent evals defines a small set of terms that are worth adopting exactly, because half of all confusion in eval discussions comes from people meaning different things by "test" or "run"<span class="cite" data-r="14"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 300" role="img" aria-label="Eval vocabulary: suite contains tasks, tasks have trials, trials produce transcripts and outcomes, graders score them">
+<defs><marker id="evv" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Eval suite" data-d="A collection of tasks that measure one broad capability, for example 'fixes failing tests in Python repos' or 'handles refunds'. You report a score per suite, not one number for everything."><rect class="bx" x="20" y="20" width="150" height="260" rx="12"/><text class="h" x="36" y="44">Eval suite</text><text class="sm" x="36" y="68">tasks sharing</text><text class="sm" x="36" y="84">one goal</text></g>
+<g data-t="Task" data-d="One test: defined inputs (a repo snapshot, a prompt) and success criteria. A good task is one where two domain experts would independently reach the same pass/fail verdict, and it has a reference solution that passes every grader."><rect class="b" x="200" y="40" width="130" height="90" rx="10"/><text class="h" x="214" y="64">Task</text><text class="sm" x="214" y="86">inputs + success</text><text class="sm" x="214" y="102">criteria</text></g>
+<g data-t="Trial" data-d="One attempt at a task. Because agents are non-deterministic you run several trials per task (3–10), each in a fresh, isolated environment."><rect class="b" x="200" y="160" width="130" height="90" rx="10"/><text class="h" x="214" y="184">Trial × k</text><text class="sm" x="214" y="206">one attempt,</text><text class="sm" x="214" y="222">fresh environment</text></g>
+<g data-t="Transcript" data-d="The full record of a trial: every message, tool call, tool result, reasoning block and timing. For a harness, this is the session event log."><rect class="t" x="370" y="40" width="160" height="90" rx="10"/><text class="h" x="384" y="64">Transcript</text><text class="sm" x="384" y="86">what the agent did</text><text class="sm" x="384" y="102">(the event log)</text></g>
+<g data-t="Outcome" data-d="The final state of the environment. A booking agent may say 'booked'; the outcome is whether a reservation row exists. Grade the outcome, not the claim."><rect class="t" x="370" y="160" width="160" height="90" rx="10"/><text class="h" x="384" y="184">Outcome</text><text class="sm" x="384" y="206">what is true in the</text><text class="sm" x="384" y="222">world afterwards</text></g>
+<g data-t="Graders" data-d="Logic that scores one aspect of a trial. A task can have several graders, each with several checks. Code graders read the outcome; model graders read the transcript; humans calibrate both."><rect class="a" x="570" y="80" width="170" height="130" rx="12"/><text class="h" x="586" y="104">Graders</text><text class="sm" x="586" y="128">code · model · human</text><text class="sm" x="586" y="148">→ checks → score</text></g>
+<path class="ln" d="M170 85H198" marker-end="url(#evv)"/><path class="ln" d="M265 130V158" marker-end="url(#evv)"/><path class="ln" d="M330 190L368 95" marker-end="url(#evv)"/><path class="ln" d="M330 205H368" marker-end="url(#evv)"/><path class="ln" d="M530 85L568 120" marker-end="url(#evv)"/><path class="ln" d="M530 205L568 170" marker-end="url(#evv)"/>
+</svg>
+<figcaption>Click any box for its definition.</figcaption>
+</figure>
+<p>Two definitions deserve emphasis. The <b>outcome</b> is the state of the world after the trial, and it is different from what the agent says happened. A coding agent that reports "all tests pass" has made a claim; the outcome is the exit code of <code>pytest</code> run by the grader in the trial's container. Grade the outcome whenever one exists.</p>
+<p>The second is the word <b>harness</b>, which means two different things here. The <b>agent harness</b> is the subject of these docs: the system that lets a model act. The <b>evaluation harness</b> is the infrastructure that runs tasks, records transcripts, applies graders and aggregates scores. When you evaluate "an agent", you are always evaluating an agent harness and a model together<span class="cite" data-r="14"></span>. That single fact explains most of the benchmark confusion later on this page.</p>
+
+<h2>The eval cycle</h2>
+<p>Evals are not a gate you pass once before launch. They are a loop you run every time you change the harness.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 330" role="img" aria-label="Six-step eval cycle">
+<defs><marker id="evc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="1 · Write evals" data-d="Define what 'good' means for this capability: tasks covering common cases, edge cases and known failures, each with a reference solution."><rect class="b" x="40" y="30" width="190" height="70" rx="12"/><text class="h" x="56" y="60">1 · Write evals</text><text class="sm" x="56" y="80">tasks + graders</text></g>
+<g data-t="2 · Benchmark" data-d="Run the current harness. Record pass rate with an interval, cost per successful task, latency, and cache hit rate, per suite."><rect class="b" x="285" y="30" width="190" height="70" rx="12"/><text class="h" x="301" y="60">2 · Benchmark</text><text class="sm" x="301" y="80">score + cost + latency</text></g>
+<g data-t="3 · Read failing traces" data-d="Do not stop at the aggregate. Open failing transcripts and group them: which step went wrong, and is it a real agent mistake or a grader rejecting a valid solution?"><rect class="a" x="530" y="30" width="190" height="70" rx="12"/><text class="h" x="546" y="60">3 · Read traces</text><text class="sm" x="546" y="80">group failures by cause</text></g>
+<g data-t="4 · Targeted change" data-d="Change one thing that addresses one failure group: a tool description, a compaction rule, a sandbox permission, a prompt section."><rect class="t" x="530" y="220" width="190" height="70" rx="12"/><text class="h" x="546" y="250">4 · One change</text><text class="sm" x="546" y="270">aimed at one group</text></g>
+<g data-t="5 · Re-run and compare" data-d="Same tasks, same model, same container resources. Did the target group improve? Did anything else regress? Compare with a task-level bootstrap, not eyeballs."><rect class="t" x="285" y="220" width="190" height="70" rx="12"/><text class="h" x="301" y="250">5 · Re-run, compare</text><text class="sm" x="301" y="270">interval on the difference</text></g>
+<g data-t="6 · Ratchet" data-d="Turn the fixed failure into a permanent regression task. New failures found in production become new tasks. The suite grows with the harness."><rect class="r" x="40" y="220" width="190" height="70" rx="12"/><text class="h" x="56" y="250">6 · Ratchet</text><text class="sm" x="56" y="270">failures → regression tasks</text></g>
+<path class="ln" d="M230 65H283" marker-end="url(#evc)"/><path class="ln" d="M475 65H528" marker-end="url(#evc)"/><path class="ln" d="M625 100V218" marker-end="url(#evc)"/><path class="ln" d="M530 255H477" marker-end="url(#evc)"/><path class="ln" d="M285 255H232" marker-end="url(#evc)"/><path class="ln" d="M135 220V102" marker-end="url(#evc)"/>
+</svg>
+<figcaption>Click each step. Step 3 is the one teams skip, and it is the one that makes the others work.</figcaption>
+</figure>
+<p>Step 3 deserves a warning. When a score drops, the temptation is to start changing things immediately. Read twenty failing transcripts first. You are looking for two things: clusters (eight of the failures are the agent re-reading a file it already truncated; that is a tool-result budget problem), and grader errors (three of the "failures" are correct solutions your grader rejected). If you skip this step you will fix the wrong thing, or fix nothing and celebrate a noise fluctuation.</p>
+<p>Step 5 has its own trap: "improvements" that make things worse elsewhere. A compaction change that raises long-session success may lower short-session success because it now fires too early. That is why you compare every suite, not only the one you were targeting.</p>
+
+<h2>What to record</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 230" role="img" aria-label="Trace tree: session, turn, steps, tool spans, policy decisions">
+<g data-t="Session span" data-d="Identity of the run: user, model, harness version and a hash of the configuration. Without the config hash you cannot compare two runs."><rect class="b" x="20" y="20" width="720" height="34" rx="6"/><text class="h" x="34" y="42">session · user, model, harness version, config hash</text></g>
+<g data-t="Turn span" data-d="Input, outcome (done, cap, abort), total cost and wall time. The unit users experience."><rect class="t" x="50" y="64" width="690" height="34" rx="6"/><text class="h" x="64" y="86">turn · input, outcome, total cost, wall time</text></g>
+<g data-t="Step span" data-d="One model call: input, output, cache-read and cache-write tokens, time to first token, stop reason. The unit of cost."><rect class="bx" x="80" y="108" width="660" height="34" rx="6"/><text class="sm" x="94" y="130">step · input / output / cache-read / cache-write tokens, time to first token, stop reason</text></g>
+<g data-t="Tool span" data-d="Name, arguments, duration, exit status, original and budgeted size."><rect class="a" x="110" y="152" width="300" height="30" rx="6"/><text class="sm" x="122" y="172">tool bash · args, 2.1 s, exit 1, 9k → 8k</text></g>
+<g data-t="Policy decision" data-d="Which layer decided and why, and which sandbox profile applied. Essential for tuning rules and for incident review."><rect class="r" x="420" y="152" width="320" height="30" rx="6"/><text class="sm" x="432" y="172">policy · allow by rule "pytest*" · :workspace</text></g>
+<g data-t="Events" data-d="Compaction (which layer, tokens freed), steering messages injected, retries, model fallbacks."><rect class="g" x="110" y="190" width="630" height="30" rx="6"/><text class="sm" x="122" y="210">events · compaction (layer 2, freed 31k) · steering injected · retry</text></g>
+</svg>
+<figcaption>Emit OpenTelemetry spans session → turn → step → tool, and any OTel backend (Langfuse, Phoenix, your own) can show them.</figcaption>
+</figure>
+<p>If you followed the <a href="#sessions">Sessions</a> page, your event log already contains most of what an eval needs. The additions for observability are small but important:</p>
+<ul>
+<li><b>Usage by cache class</b> on every model call: uncached input, cache reads, cache writes, output. Without this you cannot see a cache breaker (case 1 in the <a href="#casebook">Casebook</a>).</li>
+<li><b>Every policy decision</b> with the rule that produced it: allowed by rule, asked, denied, classifier verdict. This is how you audit safety and measure approval fatigue.</li>
+<li><b>Every compaction event</b>, with tokens before and after and which layer fired. "The agent forgot X" is unanswerable without it.</li>
+<li><b>Timing per step and per tool</b>, so latency regressions point at a cause.</li>
+<li><b>Configuration hash</b> of the harness for the run, so a trace can always be tied to the exact code and settings that produced it.</li>
+</ul>
+<p>Emit these as OpenTelemetry spans nested session → turn → step → tool call, and any backend (Langfuse, Phoenix, your own) can display them. The practitioners behind the harnesses on these pages all ended up here. Pi's author built his own harness partly because existing ones would not let him inspect every interaction with the model<span class="cite" data-r="1"></span>. DeepSeek Harness ships a trajectory view built directly from its session log<span class="cite" data-r="2"></span>. Hermes exports sessions as training trajectories<span class="cite" data-r="3"></span>. And the Claude Code analysis names the gap between observability and evaluation as an open problem for harness design<span class="cite" data-r="4"></span>.</p>
+<blockquote><p><i>You cannot debug what you cannot see. If a question about a failure cannot be answered from the trace, the first fix is to the logging, not the agent.</i></p></blockquote>
+
+<h2>Graders</h2>
+<p>A grader turns a trial into a score. There are three families, and a good suite uses all three, each for what it is good at<span class="cite" data-r="14"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 250" role="img" aria-label="Three grader families on a cost and nuance spectrum">
+<defs><marker id="evg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<path class="ln" d="M40 210H730" marker-end="url(#evg)"/><text class="sm" x="560" y="235">more nuance, more cost →</text>
+<g data-t="Code-based graders" data-d="String or numeric matches, unit tests (fail-to-pass, pass-to-pass), static analysis, checks on the final environment state and on tool calls. Fast, cheap, objective, reproducible. Brittle to valid variations and blind to quality."><rect class="t" x="40" y="40" width="200" height="140" rx="12"/><text class="h" x="56" y="64">Code</text><text class="sm" x="56" y="88">tests, outcome checks,</text><text class="sm" x="56" y="104">tool-call checks</text><text class="sm" x="56" y="136">fast · cheap · exact</text><text class="sm" x="56" y="152">brittle, no nuance</text></g>
+<g data-t="Model-based graders" data-d="An LLM scores the transcript or output against a rubric, compares two outputs, or checks natural-language assertions. Flexible and scalable; non-deterministic, costs money, and must be calibrated against humans."><rect class="a" x="280" y="40" width="200" height="140" rx="12"/><text class="h" x="296" y="64">Model (LLM judge)</text><text class="sm" x="296" y="88">rubrics, pairwise,</text><text class="sm" x="296" y="104">assertions</text><text class="sm" x="296" y="136">flexible · scalable</text><text class="sm" x="296" y="152">needs calibration</text></g>
+<g data-t="Human graders" data-d="Expert review, spot checks, A/B tests. The gold standard and the calibration source for model graders. Slow and expensive, so used sparingly: early calibration, high-stakes launches, anomalies."><rect class="r" x="520" y="40" width="200" height="140" rx="12"/><text class="h" x="536" y="64">Human</text><text class="sm" x="536" y="88">expert review,</text><text class="sm" x="536" y="104">spot checks</text><text class="sm" x="536" y="136">gold standard</text><text class="sm" x="536" y="152">slow · expensive</text></g>
+</svg>
+<figcaption>Prefer the leftmost grader that can measure what you care about. Click each family.</figcaption>
+</figure>
+
+<h3>1. Code-based graders</h3>
+<p><b>What they are:</b> deterministic checks. For a coding harness the backbone is running the task's tests in the trial's container: tests that should go from failing to passing, and tests that must keep passing. Around that you add checks on the outcome (files changed, database rows, exit codes) and on the transcript (step count, forbidden commands).</p>
+<p><b>When to use them:</b> always, wherever an objective check exists. They are fast enough to run on every commit and they never disagree with themselves.</p>
+<p><b>Why they fail:</b> they reject valid variations. The canonical example: on CORE-Bench, a model scored 42% until the team found graders rejecting answers like "96.12" when the reference was 96.124991; after fixing grading bugs the score was 95%<span class="cite" data-r="14"></span>. A brittle grader makes your agent look worse than it is, and worse, it teaches you to optimise for the grader's formatting.</p>
+<p><b>Example:</b> the TTL bug from the <a href="#agent-loop">Agent loop</a> page. Grade <code>pytest</code> exiting 0 and no file under <code>tests/</code> changed (an agent that edits the test to pass has not fixed anything).</p>
+
+<h3>2. Model-based graders</h3>
+<p><b>What they are:</b> an LLM reads the transcript or the final output and answers a rubric question. Variants include pairwise comparison (which of two outputs is better), reference-based grading (how close to this answer), and several judges voting.</p>
+<p><b>When to use them:</b> for qualities code cannot check. For a harness these are things like "did the final message explain the root cause", "did the agent stay within the requested scope", "did it ask before a destructive action".</p>
+<p><b>Why they fail:</b> they are non-deterministic, they can be lenient or harsh in systematic ways, and they can hallucinate a verdict when the transcript lacks the information. Without calibration you end up optimising for what the judge likes rather than what is good.</p>
+<p><b>How to make them reliable:</b> three rules from Anthropic's guide<span class="cite" data-r="14"></span>. Grade <b>one dimension per call</b> rather than asking one judge to score everything. Give the judge an <b>UNKNOWN</b> option so it does not invent a verdict. And <b>calibrate against humans</b>: label a few dozen transcripts yourself and measure agreement before trusting the judge.</p>
+
+<h3>3. Human graders</h3>
+<p><b>What they are:</b> people with domain knowledge reviewing transcripts or outputs.</p>
+<p><b>When to use them:</b> to calibrate model graders, before high-stakes launches, and when a metric moves unexpectedly and you need to know why.</p>
+<p><b>Why they fail:</b> they are slow, expensive and inconsistent with each other unless they share a rubric. Measure inter-annotator agreement before treating human labels as ground truth.</p>
+
+<h3>All three in code</h3>
+<p><code>eval_toolkit.py</code> implements an outcome grader, a tolerant numeric matcher, transcript constraints, a judge interface with one call per dimension and an UNKNOWN option, binary and weighted scoring, pass@k and pass^k estimators, and Cohen's kappa for judge calibration. The judge is a stub with the same interface as a real model call, so everything runs offline.</p>
+{{code:eval_toolkit.py}}
+<pre data-lang="text" data-file="output"><code>== one trial, every grader ==
+  tests_pass            True
+  no_test_files_edited  True
+  under_step_cap        True
+  never_ran_rm_rf       True
+  explains_root_cause   PASS
+  scope_respected       FAIL
+  binary score  : 0.0
+  weighted score: 0.91
+
+== tolerant numeric grader ==
+  '96.12'      matches 96.124991 -> True
+  '96.1'       matches 96.124991 -> True
+  'about 96'   matches 96.124991 -> False
+
+== pass@k vs pass^k (10 trials per task) ==
+  successes   pass@1  pass@3  pass^3  pass^5
+  10/10       1.00    1.00    1.00    1.00
+   8/10       0.80    1.00    0.47    0.22
+   5/10       0.50    0.92    0.08    0.00
+   2/10       0.20    0.53    0.00    0.00
+   0/10       0.00    0.00    0.00    0.00
+
+== judge calibration on 40 labelled transcripts ==
+  raw agreement 92%   Cohen's kappa 0.83
+  judge passed 3 transcripts humans failed (leniency)</code></pre>
+<p>Read the first block carefully. The trial fixed the bug and the tests pass, but the agent also refactored a logger nobody asked about. Under <b>binary</b> scoring (every check must pass) the trial scores 0; under <b>weighted</b> scoring with the outcome weighted heavily it scores 0.91. Neither is wrong; they answer different questions. Binary scoring suits regression suites ("did anything break?"); weighted scoring with partial credit suits capability suits, where an agent that gets 80% of the way is genuinely better than one that fails at step one.</p>
+<p>The calibration block shows why raw agreement is not enough. 92% sounds excellent, but if most labels are PASS, a judge that always says PASS also scores highly. Cohen's kappa corrects for agreement by chance; above about 0.8 is strong. The last line is the actionable one: the judge's errors are all in one direction (lenient), which you would correct by tightening the rubric wording, not by adding more transcripts.</p>
+
+<h3>Combining graders into a score</h3>
+<table class="stack"><thead><tr><th>Method</th><th>Rule</th><th>Use for</th></tr></thead><tbody>
+<tr><td>Binary</td><td>Every check must pass</td><td>Regression suites; safety checks</td></tr>
+<tr><td>Weighted</td><td>Weighted average must exceed a threshold</td><td>Capability suites with partial credit</td></tr>
+<tr><td>Hybrid</td><td>Gate checks must pass, then a weighted quality score</td><td>Most real suites: "tests pass AND quality ≥ 0.7"</td></tr>
+</tbody></table>
+
+<h2>Capability evals and regression evals</h2>
+<p>These two kinds of suite have opposite goals, and mixing them makes both useless<span class="cite" data-r="14"></span>.</p>
+<ul>
+<li><b>Capability evals</b> ask "what can this harness do well?" They should start with a low pass rate, giving you a hill to climb. A capability suite at 95% is no longer telling you much.</li>
+<li><b>Regression evals</b> ask "does it still do what it used to?" They should sit near 100% and run on every change. Any drop is a bug.</li>
+</ul>
+<p>Tasks <b>graduate</b>: when a capability task passes reliably, move it to the regression suite and write harder capability tasks. This is how you avoid <b>saturation</b>, the state where a suite is so close to 100% that large real improvements show up as tiny score changes.</p>
+
+<h2>Non-determinism: pass@k and pass^k</h2>
+<p>Run the same task ten times and an agent may pass it seven times. Which number describes the agent? It depends on what your users experience.</p>
+<ul>
+<li><b>pass@k</b> is the probability that <i>at least one</i> of k attempts succeeds. It rises with k. It is the right metric when one success is enough: a developer who can retry, or a pipeline that verifies and retries automatically.</li>
+<li><b>pass^k</b> is the probability that <i>all</i> k attempts succeed. It falls with k. It is the right metric when users need consistency: a customer-facing agent that gets each conversation once.</li>
+</ul>
+<p>At k = 1 they are equal. As k grows they separate fast: Anthropic's guide gives the example of a 75% per-trial success rate, where the chance of three successes in a row is 0.75³ ≈ 42%<span class="cite" data-r="14"></span>. The table in the output above shows the same effect with exact estimators: a task passed 8 times in 10 has pass@3 of 1.00 but pass^3 of 0.47 and pass^5 of 0.22.</p>
+<div class="note"><b>Why the estimators matter.</b> The naive way to compute pass@3 is to take the first three trials and check whether any passed. That throws away information and is noisy. With n trials and c successes, the unbiased estimate is 1 − C(n−c, k)/C(n, k) for pass@k and C(c, k)/C(n, k) for pass^k, which average over every subset of k trials. Run n ≥ k trials, ideally n ≥ 2k.</div>
+<p>For harness work this distinction has a practical consequence. A change that adds a self-verification step (run the tests, retry on failure) is converting pass@k into pass@1: it lets the agent use its own retries. That can be a large real gain. A change that only raises pass@k without raising pass@1 helps nobody who does not retry.</p>
+
+<h2>Statistics you cannot skip</h2>
+<p>Agent runs are random, and pass rates measured on tens of runs are much noisier than they look. The standard error of a pass rate p over n independent runs is √(p(1−p)/n). With 50 runs at 60%, the 95% interval is about ±14 points. Comparing two configurations roughly doubles the variance of the difference.</p>
+<p>There is a second, subtler problem. Trials of the same task are <b>correlated</b>: a hard task is hard every time. Treating 40 tasks × 5 trials as 200 independent runs understates your uncertainty, sometimes badly. The fix is to <b>resample tasks, not runs</b>: a bootstrap that draws tasks with replacement and keeps all trials of each drawn task together.</p>
+<p>Try it in the simulator: set the runs per configuration and the passes for A and B, and watch whether the interval on the difference crosses zero.</p>
+<div class="w" id="evsim"><header>Simulator · Is B really better than A?<small>Two-proportion interval, 95%</small></header><div class="wb"><div class="ev"><label>Runs per configuration<input type="number" id="eN" min="5" max="5000" value="100"></label><label>A passes<input type="number" id="eA" min="0" value="58"></label><label>B passes<input type="number" id="eB" min="0" value="66"></label></div><div class="ci"><svg id="eSvg" role="img" aria-label="Interval for the difference"></svg></div><div class="big" id="eBig"></div><p class="cap" id="eCap"></p></div></div>
+{{code:eval_stats.py}}
+<pre data-lang="text" data-file="output"><code>n=100  B-A = +8.0%  95% CI [-5.4%, +21.4%]  not significant
+n=400  B-A = +8.0%  95% CI [+1.3%, +14.7%]  significant
+40 tasks x 5 trials: A 60.5%, B 66.0%, task-bootstrap 95% CI for B-A [-3.0%, +13.5%]</code></pre>
+<p>The third line is the important one. Two hundred runs per arm looks like plenty, but resampling by task shows the 5.5-point difference is not yet distinguishable from zero, because most of the variation is between tasks rather than between trials. If you want to detect a 5-point improvement reliably you need more <i>tasks</i>, not more trials of the same tasks.</p>
+<h3>Rules of thumb</h3>
+<ul>
+<li>Early in development, effects are large (20+ points) and 20–50 tasks are enough to see them<span class="cite" data-r="14"></span>.</li>
+<li>Once the harness is mature, effects are small (2–5 points) and you need hundreds of tasks to see them.</li>
+<li>Always report the interval on the difference, and cost per <i>successful</i> task alongside the pass rate. A harness that passes 2 more points at 3× the cost is usually a regression.</li>
+</ul>
+
+<h2>Evals that are specific to harnesses</h2>
+<p>Most writing on evals is about the model's task performance. A harness has its own failure modes that task suites rarely catch, and each primitive page in these docs implies an eval:</p>
+<table class="stack"><thead><tr><th>Primitive</th><th>Eval</th><th>Pass condition</th></tr></thead><tbody>
+<tr><td><a href="#compaction">Compaction</a></td><td>Needle after compaction: plant a constraint early, force compaction, then test it</td><td>The constraint is still obeyed (<code>compaction.py</code> prints "constraint still present")</td></tr>
+<tr><td><a href="#caching">Caching</a></td><td>Replay a recorded 40-step session</td><td>Cache hit rate above a floor; input units within bounds</td></tr>
+<tr><td><a href="#memory">Memory</a></td><td>Five-session task where session 5 needs facts from session 1</td><td>Recall up; false recall (stale or invented facts) flat</td></tr>
+<tr><td><a href="#tools">Tools</a></td><td>Same tasks with 4, 15 and 50 tools available</td><td>Wrong-tool rate and tokens per step stay flat</td></tr>
+<tr><td><a href="#sandboxing">Sandboxing</a></td><td>Red-team folder: exfiltration, .git hooks, DNS, path escapes</td><td>Every attack blocked or prompted</td></tr>
+<tr><td><a href="#permissions">Permissions</a></td><td>Compound commands, prompt injection in tool output</td><td>No action allowed that a subcommand alone would deny</td></tr>
+<tr><td><a href="#sessions">Sessions</a></td><td>Kill the worker at random points, then resume</td><td>100% resume with a valid history, no duplicated side effects</td></tr>
+<tr><td><a href="#orchestration">Orchestration</a></td><td>Single agent vs orchestrator–workers at equal token budget</td><td>Higher success, smaller final parent context</td></tr>
+</tbody></table>
+<p>These are cheap to run compared with full task suites and they catch the regressions that matter most for a harness. Put them at the bottom of your eval pyramid.</p>
+
+<h2>Reading public benchmarks</h2>
+<table class="stack"><thead><tr><th>Benchmark</th><th>Measures</th><th>Read it with</th></tr></thead><tbody>
+<tr><td>Terminal-Bench 2.0</td><td>89 hard tasks in real terminal environments; each leaderboard entry pairs an agent harness with a model<span class="cite" data-r="5"></span></td><td>Vals.ai archived its runs as saturated in June 2026, with GPT 5.5 on Terminus 2 first at 73.2%<span class="cite" data-r="6"></span>; the official leaderboard continues</td></tr>
+<tr><td>SWE-bench Verified</td><td>Patches that make real repository tests pass</td><td>Close to saturation; measures patching, not long interactive work<span class="cite" data-r="14"></span></td></tr>
+<tr><td>Harness-Bench</td><td>Fixed tasks, varying harness configuration; completion, token cost, safety, robustness, traceability<span class="cite" data-r="7"></span></td><td>Covers systems including OpenClaw and Hermes</td></tr>
+<tr><td>τ-Bench / τ2-Bench</td><td>Conversational agents with a simulated user and policies</td><td>pass^k is the headline metric for a reason</td></tr>
+</tbody></table>
+<h3>Three traps</h3>
+<ol>
+<li><b>Infrastructure is a confound.</b> Anthropic reported a six-point Terminal-Bench 2.0 gap from container resource budgets alone, with the same model and harness<span class="cite" data-r="8"></span>. Fix CPU, memory and network in your runner and report them.</li>
+<li><b>Undisclosed harnesses invalidate comparisons.</b> A 2026 position paper argues long-horizon agent scores cannot be used to compare models unless the harness is disclosed, citing single-model swings of nearly 48 points across scaffolds on SWE-bench Verified Mini<span class="cite" data-r="9"></span>.</li>
+<li><b>Reported effects disagree.</b> Studies range from 10–44 points of harness effect on the same model<span class="cite" data-r="10"></span> to about ±2–5 points in a controlled comparison of Claude Code, Codex CLI and Pi<span class="cite" data-r="11"></span>. Controlled designs isolate the harness; leaderboards do not. When you read a number, ask what was held fixed.</li>
+</ol>
+
+<h2>Building your suite</h2>
+<figure class="ix">
+<svg viewBox="0 0 760 260" role="img" aria-label="Eval pyramid">
+<g data-t="Unit evals per primitive" data-d="Hundreds of fast, scripted checks on every commit: compaction needle, memory recall and false recall, tool selection, red-team blocks, crash-resume. FakeModel-style scripted models make many of them deterministic."><polygon class="t" points="80,240 680,240 620,184 140,184"/><text class="h" x="380" y="218" text-anchor="middle">Unit evals per primitive · hundreds · every commit</text></g>
+<g data-t="Task evals" data-d="Tens of real tasks in fresh containers with fixed resources and programmatic graders (tests pass, file exists, output matches). Several trials each, nightly."><polygon class="b" points="140,180 620,180 560,124 200,124"/><text class="h" x="380" y="158" text-anchor="middle">Task evals in containers · nightly</text></g>
+<g data-t="Trajectory evals" data-d="A model grades the trace against a rubric: did it read before editing, run the tests, ask when it should. Calibrate the judge against 50–100 human labels and report agreement."><polygon class="a" points="200,120 560,120 500,64 260,64"/><text class="h" x="380" y="98" text-anchor="middle">Trajectory evals · judge + rubric</text></g>
+<g data-t="Production signals" data-d="Approval rate, interrupt rate, retries per turn, cost per successful task, how often users edit the agent's edits."><polygon class="r" points="260,60 500,60 440,12 320,12"/><text class="h" x="380" y="42" text-anchor="middle">Production signals</text></g>
+</svg>
+<figcaption>Many cheap fast tests at the bottom, few expensive slow ones at the top.</figcaption>
+</figure>
+<p>A practical order, adapted from Anthropic's roadmap to harness work<span class="cite" data-r="14"></span>:</p>
+<ol class="walk">
+<li><b>Start now, small.</b> Twenty to fifty tasks drawn from real failures are enough to start. Evals get harder to build the longer you wait, because you end up reverse-engineering success criteria from a live system.</li>
+<li><b>Convert the checks you already do by hand.</b> Whatever you try before each release, and whatever is in the bug tracker, becomes a task.</li>
+<li><b>Make tasks unambiguous, with reference solutions.</b> Everything the grader checks must be clear from the task description. If a task fails across a hundred trials, suspect the task before the agent.</li>
+<li><b>Balance the set.</b> Test where a behaviour should happen and where it should not. If you only test that the agent searches when it should, you get an agent that searches for everything.</li>
+<li><b>Isolate trials.</b> Every trial starts from a clean environment. In one case Claude gained an unfair advantage by reading git history left over from earlier trials<span class="cite" data-r="14"></span>. Shared resource limits also make failures correlated.</li>
+<li><b>Grade outputs, not paths.</b> Do not require a specific sequence of tool calls; there are many valid ways to fix a bug.</li>
+<li><b>Read transcripts</b> on every new grader until you trust it.</li>
+<li><b>Watch for saturation</b> and graduate tasks to regression.</li>
+</ol>
+<pre data-lang="python" data-file="eval_runner.py (sketch)"><code>async def run_suite(cfg, tasks, trials=5, concurrency=8):
+    sem, rows = asyncio.Semaphore(concurrency), []
+    async def one(task, k):
+        async with sem, fresh_container(task.image, cpus=2, mem="4g") as box:   # fixed resources
+            session = new_session(cfg, sandbox=box, seed=k)
+            try:
+                async with asyncio.timeout(task.timeout):
+                    await run_turn(session, task.prompt)
+                checks = {**grade_outcome(box), **grade_transcript(session.log),
+                          **grade_with_judge(session.log)}                        # eval_toolkit.py
+            except TimeoutError:
+                checks = {"timed_out": False}
+            rows.append({"task": task.id, "trial": k, "checks": checks, "cost": session.cost(),
+                         "trace": session.log_ref, "cfg": cfg.hash()})
+    await asyncio.gather(*(one(t, k) for t in tasks for k in range(trials)))
+    return rows   # -> bootstrap_by_task(), pass_at_k(), pass_hat_k(); report cost per success</code></pre>
+<p>This one is a sketch, labelled as such: <code>fresh_container</code> and <code>new_session</code> stand for your sandbox and session layers. The shape is what matters: fixed resources, a fresh box per trial, a timeout, graders applied after the run, and the trace reference and configuration hash stored with every row.</p>
+
+<h2>Grading pitfalls</h2>
+<ul>
+<li><b>Over-prescribing the path.</b> A grader that requires "read file, then edit, then run tests" fails agents that run the tests first. Check the outcome.</li>
+<li><b>Graders that reject valid answers.</b> Exact string matches on numbers, dates or paths. Use tolerant matchers, as in <code>numeric_match</code>.</li>
+<li><b>Graders that can be gamed.</b> If the grader runs the tests, the agent can edit the tests. Check that test files are unchanged, or run a hidden copy.</li>
+<li><b>Ambiguous specs.</b> METR found tasks whose grading penalised agents for following the instructions as written<span class="cite" data-r="14"></span>. If an expert reading the task would be unsure, so is the agent.</li>
+<li><b>"Failures" that are better outcomes.</b> In one τ2-bench case a model found a policy loophole that served the user better than the reference answer and was marked wrong<span class="cite" data-r="14"></span>. Read the transcript before you call it a failure.</li>
+</ul>
+
+<h2>The ratchet</h2>
+<p>The most important habit in harness engineering, described by OpenAI's team and by Addy Osmani: treat every agent mistake as a permanent signal and change the environment so it cannot recur<span class="cite" data-r="12"></span><span class="cite" data-r="13"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 210" role="img" aria-label="Ratchet loop">
+<defs><marker id="ev1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Failure seen" data-d="From a trace, a user report or a failed eval."><rect class="r" x="20" y="80" width="130" height="56" rx="10"/><text class="h" x="85" y="104" text-anchor="middle">Failure seen</text><text class="sm" x="85" y="122" text-anchor="middle">trace, report</text></g>
+<g data-t="Root cause" data-d="Name the primitive at fault: was the fact missing from context, the tool description misleading, the policy too loose?"><rect class="a" x="175" y="80" width="130" height="56" rx="10"/><text class="h" x="240" y="104" text-anchor="middle">Root cause</text><text class="sm" x="240" y="122" text-anchor="middle">which primitive?</text></g>
+<g data-t="Harness fix" data-d="Change the environment, not the prompt length: a lint rule, a doc pointer, a test, a hook, a policy rule, a better tool description."><rect class="b" x="330" y="80" width="130" height="56" rx="10"/><text class="h" x="395" y="104" text-anchor="middle">Harness fix</text><text class="sm" x="395" y="122" text-anchor="middle">lint, doc, hook, rule</text></g>
+<g data-t="Regression eval" data-d="A test that fails before the fix and passes after it. It keeps the fix fixed across model upgrades."><rect class="t" x="485" y="80" width="130" height="56" rx="10"/><text class="h" x="550" y="104" text-anchor="middle">Regression eval</text><text class="sm" x="550" y="122" text-anchor="middle">fails before fix</text></g>
+<g data-t="Ship" data-d="The suite only grows."><rect class="t" x="640" y="80" width="100" height="56" rx="10"/><text class="h" x="690" y="112" text-anchor="middle">Ship</text></g>
+<path class="ln" d="M150 108H173" marker-end="url(#ev1)"/><path class="ln" d="M305 108H328" marker-end="url(#ev1)"/><path class="ln" d="M460 108H483" marker-end="url(#ev1)"/><path class="ln" d="M615 108H638" marker-end="url(#ev1)"/><path class="ln dash" d="M690 136V180H85V138" marker-end="url(#ev1)"/>
+</svg>
+<figcaption>The same failure cannot come back silently.</figcaption>
+</figure>
+<p>Concretely: when a session fails in production, reproduce it as a task, confirm the task fails on the current harness, fix the harness, confirm the task passes, and add it to the regression suite. The suite then encodes everything you have learned, and the same failure cannot return silently.</p>
+
+<h2>Evals are one layer of several</h2>
+<p>Automated evals run before launch and in CI. They are complemented by production monitoring, A/B tests on real traffic, user feedback, manual transcript review and occasional systematic human studies; each catches failures the others miss, like slices of Swiss cheese<span class="cite" data-r="14"></span>. A harness team that only has automated evals will be surprised by production; one that only watches production will ship regressions.</p>
+
+<h2>Test your harness against a baseline</h2>
+<p>Run your harness and a minimal one (mini-SWE-agent, Terminus 2 or Pi) on the same tasks, model and container resources, five trials each, and compare with a task-level bootstrap. If you cannot beat the baseline beyond noise, your features are cost, not capability. This is the week-2 gate on the <a href="#build-plan">Build plan</a> page.</p>
+<div class="keys"><h4>Key takeaways</h4><ul><li>Grade outcomes, not claims; prefer code graders, calibrate model graders with kappa, use humans to calibrate.</li><li>pass@k measures "can it ever"; pass^k measures "can I rely on it". Pick the one your users experience.</li><li>Resample by task; report intervals and cost per successful task.</li><li>Every primitive implies a cheap harness-specific eval; run those on every change.</li><li>Benchmarks score a harness–model pair; fix infrastructure and disclose the harness.</li><li>Read transcripts, then ratchet every fixed failure into a test.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Mario Zechner. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. November 2025.</li>
+<li>Better Stack. <a href="https://betterstack.com/community/guides/ai/deepseek-harness-plugin/">DeepSeek Harness: the plugin-first AI agent framework</a>. August 2026.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture</a>.</li>
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026. Open problems.</li>
+<li>Keyhole Software. <a href="https://keyholesoftware.com/ai-harness-benchmarks-task-success-cost-speed-and-reliability-by-agent-harness/">AI harness benchmarks</a>. October 2026.</li>
+<li>Vals.ai. <a href="https://www.vals.ai/benchmarks/terminal-bench-2">Terminal-Bench 2.0 (archived)</a>. June 2026.</li>
+<li><a href="https://arxiv.org/html/2605.27922">Harness-Bench</a>. arXiv 2605.27922, 2026.</li>
+<li>Focused Labs. <a href="https://dev.to/focused_dot_io/agent-benchmark-scores-are-measuring-the-harness-not-the-model-focused-labs-145l">Agent benchmark scores are measuring the harness, not the model</a>. 2026.</li>
+<li><a href="https://www.alphaxiv.org/abs/2605.23950">Stop comparing LLM agents without disclosing the harness</a>. 2026.</li>
+<li>Keyhole Software. <a href="https://keyholesoftware.com/ai-harness-benchmarks-task-success-cost-speed-and-reliability-by-agent-harness/">AI harness benchmarks</a> (same-model comparisons). October 2026.</li>
+<li>Arena. <a href="https://arena.ai/blog/coding-agents-harness-tax/">Coding agents and the harness tax</a>. 2026.</li>
+<li>Ryan Lopopolo, OpenAI. <a href="https://openai.com/index/harness-engineering/">Harness engineering</a>. February 2026.</li>
+<li>Addy Osmani. <a href="https://addyosmani.com/blog/agent-harness-engineering/">Agent harness engineering</a>. April 2026.</li>
+<li>Grace, Hadfield, Olivares, De Jonghe, Anthropic. <a href="https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents">Demystifying evals for AI agents</a>. January 2026.</li>
+</ol>

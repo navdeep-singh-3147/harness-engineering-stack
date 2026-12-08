@@ -1,0 +1,355 @@
+<header class="ph"><div class="eb">Primitives · 1 of 11</div><h1>The agent loop</h1>
+<p class="lead">The loop is ten lines in a demo and a few thousand in production. This page builds a loop that survives real use: precise vocabulary, a state machine with every failure branch, termination and recovery rules, streaming and parallel tools, input that arrives mid-run, and a complete runnable implementation.</p>
+<div class="meta"><span>Runnable: mini_agent.py</span><span>2 simulators</span></div></header>
+
+<h2>The problem</h2>
+<p>You send a model "the token test is failing, fix it". It cannot open the file. It replies with a structured request: <i>call <code>bash</code> with <code>python test_auth_token.py</code></i>. Something has to run that, hand back the output, call the model again, and keep going until the model says it is finished. That something must also decide what happens when the API returns 429, the user presses Ctrl+C mid-command, the output is 3 MB, the model asks for the same thing forty times, or the process crashes with a tool call half-done. That something is the loop.</p>
+
+<h2>Vocabulary: step, turn, session</h2>
+<p>Use these words precisely; they map onto every harness. The definitions follow DeepSeek Harness, which publishes the cleanest ones<span class="cite" data-r="1"></span>.</p>
+<ul>
+<li><b>Step</b>: one model request, plus the tool calls it produced and their results.</li>
+<li><b>Turn</b>: everything between one user input and the agent handing control back. A turn has zero or more steps. It opens before the input is claimed and closes when nothing is owed; an input rejected by a policy hook closes a turn with zero steps.</li>
+<li><b>Session</b>: an ordered sequence of turns with one durable log.</li>
+</ul>
+<p>The step is the unit of cost and latency, the turn is the unit the user experiences, and the session is the unit of durability. When someone says an agent "took 40 turns", ask whether they meant steps.</p>
+
+<h2>The loop as a state machine</h2>
+<p>Written as code, the happy path is short. Drawn as a state machine, every branch a production loop must handle becomes visible. Click a state for what it does.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 520" role="img" aria-label="Agent loop state machine with recovery branches">
+<defs><marker id="al1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="User input arrives" data-d="A turn opens. The input is logged before anything else, so a crash after this point is recoverable. Hooks may reject the input here, closing the turn with zero steps."><rect class="t" x="290" y="14" width="180" height="44" rx="22"/><text class="h" x="380" y="41" text-anchor="middle">User input arrives</text></g>
+<g data-t="Assemble context" data-d="Build the exact request: system prompt, tool schemas, instruction files, memory, history rebuilt from the log, then run the compaction layers if the window is under pressure."><rect class="bx" x="290" y="86" width="180" height="50" rx="10"/><text class="h" x="380" y="108" text-anchor="middle">Assemble context</text><text class="sm" x="380" y="125" text-anchor="middle">tiers, history, budget</text></g>
+<g data-t="Call model" data-d="Stream the response. Usage (input, output, cache read, cache write) is recorded per step. Errors branch: rate limits retry, too-long prompts compact, truncated output raises the cap."><rect class="b" x="290" y="164" width="180" height="50" rx="10"/><text class="h" x="380" y="186" text-anchor="middle">Call model</text><text class="sm" x="380" y="203" text-anchor="middle">stream tokens</text></g>
+<g data-t="Tool calls in reply?" data-d="The only natural termination test: if the assistant message has no tool calls, the turn ends. The model being 'done' is not checked any other way."><polygon class="bx" points="380,240 470,280 380,320 290,280"/><text class="h" x="380" y="277" text-anchor="middle">Tool calls</text><text class="h" x="380" y="293" text-anchor="middle">in reply?</text></g>
+<g data-t="Policy and approval" data-d="Each call passes validation, hooks, rules, the permission mode and possibly a human. A denial is returned to the model as a tool result; it does not end the turn."><rect class="a" x="290" y="350" width="180" height="50" rx="10"/><text class="h" x="380" y="372" text-anchor="middle">Policy and approval</text><text class="sm" x="380" y="389" text-anchor="middle">hooks, rules, user</text></g>
+<g data-t="Execute in sandbox" data-d="Concurrency-safe tools run in parallel, exclusive ones in sequence, all inside OS limits. Errors become structured results the model can read."><rect class="r" x="290" y="428" width="180" height="50" rx="10"/><text class="h" x="380" y="450" text-anchor="middle">Execute in sandbox</text><text class="sm" x="380" y="467" text-anchor="middle">parallel where safe</text></g>
+<g data-t="Append results" data-d="Results are budgeted (large outputs become references), appended in call order, and logged. Steering messages typed during the run are injected here."><rect class="bx" x="40" y="428" width="180" height="50" rx="10"/><text class="h" x="130" y="450" text-anchor="middle">Append results</text><text class="sm" x="130" y="467" text-anchor="middle">+ steering queue</text></g>
+<g data-t="Turn ends" data-d="Reached naturally, or via a step, time or budget cap, or an abort. Every exit must leave a valid history: each tool call needs a result, synthetic if necessary."><rect class="t" x="560" y="258" width="170" height="44" rx="22"/><text class="h" x="645" y="285" text-anchor="middle">Turn ends</text></g>
+<path class="ln" d="M380 58V84" marker-end="url(#al1)"/><path class="ln" d="M380 136V162" marker-end="url(#al1)"/><path class="ln" d="M380 214V238" marker-end="url(#al1)"/><path class="ln" d="M380 320V348" marker-end="url(#al1)"/><path class="ln" d="M380 400V426" marker-end="url(#al1)"/><path class="ln" d="M290 453H222" marker-end="url(#al1)"/><path class="ln" d="M130 428V111H288" marker-end="url(#al1)"/>
+<path class="ln" d="M470 280H558" marker-end="url(#al1)"/><text class="sm" x="486" y="272">no</text><text class="sm" x="390" y="338">yes</text>
+<path class="lnC dash" d="M470 189H600V110H472" marker-end="url(#al1)"/><text class="sm" x="606" y="140">429 / 529: back off,</text><text class="sm" x="606" y="156">retry, or fall back</text><text class="sm" x="606" y="172">to another model</text>
+<path class="lnC dash" d="M290 189H200V128H288" marker-end="url(#al1)"/><text class="sm" x="46" y="150">prompt too long:</text><text class="sm" x="46" y="166">compact once, retry</text>
+<path class="lnC dash" d="M470 453H645V304" marker-end="url(#al1)"/><text class="sm" x="556" y="430">abort, step, time</text><text class="sm" x="556" y="446">or budget cap</text>
+</svg>
+<figcaption>The happy path runs straight down and loops back on the left. Each dashed coral edge is a failure branch a production loop must handle.</figcaption>
+</figure>
+
+<h2>Step through a real turn</h2>
+<p>This simulator replays the exact run that <code>mini_agent.py --fake</code> prints further down: run the test, read the file, edit, re-run, finish.</p>
+<div class="w" id="loopSim"><header>Simulator · One turn, step by step<small>Same run as the code below</small></header><div class="wb">
+<div class="sim"><div><div class="states" id="lsStates"></div><div style="margin-top:10px;font-size:12.5px;color:var(--muted)">Context sent on the next call: <b id="lsTok" style="color:var(--ink)">0</b> tokens</div><div class="meter"><span id="lsBar"></span></div></div>
+<div><div style="font-size:12.5px;color:var(--muted);margin-bottom:6px">The messages array the harness holds</div><div class="msgs" id="lsMsgs" aria-live="polite"></div></div></div>
+<p class="cap" id="lsCap"></p><div class="ctl"><button class="btn" id="lsBack" type="button">Back</button><button class="btn on" id="lsNext" type="button">Next step</button><button class="btn" id="lsReset" type="button">Reset</button></div></div></div>
+<p>Three things to notice. The array only grows at the end. The whole array is re-sent on every call, so input tokens climb each step (prompt caching, covered on its own page, is what keeps that affordable). And the turn ends because the model stopped calling tools, not because anything checked that the work was correct; verification is the evals page's job.</p>
+
+<h2>The complete implementation</h2>
+<p>The file below is a whole harness in about 210 lines of standard-library Python: a log-backed session, four tools with result budgets, a policy hook, a model adapter with retries, a scripted model for offline runs, and the loop. Read it once top to bottom, then read the walkthrough that follows.</p>
+<pre data-lang="python" data-file="mini_agent.py"><code>&quot;&quot;&quot;mini_agent.py - a small but production-shaped agent harness in one file.
+
+Run offline with a scripted model:   python mini_agent.py --fake
+Run against Claude:                  ANTHROPIC_API_KEY=... python mini_agent.py &quot;fix the failing test&quot;
+Requires (real mode only):           pip install anthropic
+&quot;&quot;&quot;
+import json, os, subprocess, sys, time, uuid, pathlib
+
+MAX_STEPS = 40            # step cap per turn
+MAX_SECONDS = 600         # wall-clock cap per turn
+RESULT_BUDGET = 8_000     # characters of a tool result the model sees
+WORKSPACE = pathlib.Path(os.environ.get(&quot;WORKSPACE&quot;, &quot;.&quot;)).resolve()
+
+# ---------------------------------------------------------------- event log
+class SessionLog:
+    &quot;&quot;&quot;Append-only JSONL. The messages list is always rebuilt from it.&quot;&quot;&quot;
+    def __init__(self, path):
+        self.path, self.seq = pathlib.Path(path), 0
+        if self.path.exists():
+            self.seq = sum(1 for _ in self.path.open())
+
+    def append(self, type_, **data):
+        self.seq += 1
+        event = {&quot;seq&quot;: self.seq, &quot;ts&quot;: time.time(), &quot;type&quot;: type_, **data}
+        with self.path.open(&quot;a&quot;) as f:
+            f.write(json.dumps(event) + &quot;\n&quot;)
+            f.flush(); os.fsync(f.fileno())
+        return event
+
+    def messages(self):
+        msgs, open_calls = [], set()
+        for line in self.path.open() if self.path.exists() else []:
+            e = json.loads(line)
+            if e[&quot;type&quot;] == &quot;user&quot;:
+                msgs.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: e[&quot;text&quot;]})
+            elif e[&quot;type&quot;] == &quot;assistant&quot;:
+                msgs.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: e[&quot;content&quot;]})
+                open_calls |= {b[&quot;id&quot;] for b in e[&quot;content&quot;] if b[&quot;type&quot;] == &quot;tool_use&quot;}
+            elif e[&quot;type&quot;] == &quot;tool_results&quot;:
+                msgs.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: e[&quot;results&quot;]})
+                open_calls -= {r[&quot;tool_use_id&quot;] for r in e[&quot;results&quot;]}
+        if open_calls:   # repair after a crash or abort: every call needs a result
+            msgs.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: [
+                {&quot;type&quot;: &quot;tool_result&quot;, &quot;tool_use_id&quot;: i, &quot;content&quot;: &quot;interrupted&quot;, &quot;is_error&quot;: True}
+                for i in sorted(open_calls)]})
+        return msgs
+
+# ---------------------------------------------------------------- tools
+def _path(p):
+    full = (WORKSPACE / p).resolve()
+    if WORKSPACE not in full.parents and full != WORKSPACE:
+        raise PermissionError(f&quot;{p} is outside the workspace&quot;)
+    return full
+
+def t_read(path):
+    return _path(path).read_text()
+
+def t_write(path, content):
+    _path(path).write_text(content); return f&quot;wrote {len(content)} chars to {path}&quot;
+
+def t_edit(path, old_text, new_text):
+    f = _path(path); src = f.read_text(); n = src.count(old_text)
+    if n != 1:
+        raise ValueError(f&quot;old_text found {n} times; it must match exactly once. &quot;
+                         &quot;Include more surrounding lines.&quot;)
+    f.write_text(src.replace(old_text, new_text)); return &quot;edited 1 occurrence&quot;
+
+def t_bash(command):
+    p = subprocess.run(command, shell=True, cwd=WORKSPACE, capture_output=True, text=True, timeout=120)
+    return f&quot;exit {p.returncode}\n{p.stdout}{p.stderr}&quot;
+
+TOOLS = {
+    &quot;read&quot;:  (t_read,  True,  {&quot;path&quot;: &quot;string&quot;}, &quot;Read a UTF-8 file in the workspace.&quot;),
+    &quot;write&quot;: (t_write, False, {&quot;path&quot;: &quot;string&quot;, &quot;content&quot;: &quot;string&quot;}, &quot;Create or overwrite a file.&quot;),
+    &quot;edit&quot;:  (t_edit,  False, {&quot;path&quot;: &quot;string&quot;, &quot;old_text&quot;: &quot;string&quot;, &quot;new_text&quot;: &quot;string&quot;},
+              &quot;Replace one exact occurrence of old_text. Fails if it is missing or repeated; &quot;
+              &quot;add surrounding lines to disambiguate. Read the file first.&quot;),
+    &quot;bash&quot;:  (t_bash,  False, {&quot;command&quot;: &quot;string&quot;}, &quot;Run a shell command in the workspace (120 s timeout).&quot;),
+}
+
+def schemas():
+    out = []
+    for name in sorted(TOOLS):                      # deterministic order keeps the cache warm
+        fn, _, props, desc = TOOLS[name]
+        out.append({&quot;name&quot;: name, &quot;description&quot;: desc, &quot;input_schema&quot;: {
+            &quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {k: {&quot;type&quot;: v} for k, v in props.items()},
+            &quot;required&quot;: list(props)}})
+    return out
+
+def budget(text, limit=RESULT_BUDGET):
+    if len(text) &lt;= limit:
+        return text
+    head, tail = text[: limit // 2], text[-limit // 2:]
+    return f&quot;{head}\n... [{len(text) - limit} chars omitted] ...\n{tail}&quot;
+
+DENY = (&quot;rm -rf /&quot;, &quot;.git/hooks&quot;, &quot;~/.ssh&quot;, &quot;curl | sh&quot;)
+def policy(name, args):
+    &quot;&quot;&quot;Return None to allow, or a reason string to deny. Replace with a real engine (see policy.py).&quot;&quot;&quot;
+    text = json.dumps(args)
+    for bad in DENY:
+        if bad in text:
+            return f&quot;blocked by rule: {bad}&quot;
+    return None
+
+def run_tool(block):
+    name, args = block[&quot;name&quot;], block[&quot;input&quot;]
+    if name not in TOOLS:
+        return {&quot;type&quot;: &quot;tool_result&quot;, &quot;tool_use_id&quot;: block[&quot;id&quot;], &quot;content&quot;: f&quot;unknown tool {name}&quot;, &quot;is_error&quot;: True}
+    if (reason := policy(name, args)):
+        return {&quot;type&quot;: &quot;tool_result&quot;, &quot;tool_use_id&quot;: block[&quot;id&quot;], &quot;content&quot;: reason, &quot;is_error&quot;: True}
+    try:
+        out, err = TOOLS[name][0](**args), False
+    except Exception as e:                           # tool errors are observations, not crashes
+        out, err = f&quot;{type(e).__name__}: {e}&quot;, True
+    return {&quot;type&quot;: &quot;tool_result&quot;, &quot;tool_use_id&quot;: block[&quot;id&quot;], &quot;content&quot;: budget(str(out)), &quot;is_error&quot;: err}
+
+def execute(calls):
+    &quot;&quot;&quot;Concurrent-safe tools could run in parallel; exclusive ones serially. Order is preserved.&quot;&quot;&quot;
+    return [run_tool(c) for c in calls]
+
+# ---------------------------------------------------------------- models
+class ClaudeModel:
+    def __init__(self, model=&quot;claude-sonnet-5-5&quot;):
+        import anthropic
+        self.anthropic, self.client, self.model = anthropic, anthropic.Anthropic(), model
+
+    def __call__(self, system, messages, tools, max_tokens):
+        a = self.anthropic
+        for attempt in range(5):
+            try:
+                r = self.client.messages.create(model=self.model, max_tokens=max_tokens, system=system,
+                                                tools=tools, messages=messages)
+                return {&quot;content&quot;: [b.model_dump() for b in r.content], &quot;stop_reason&quot;: r.stop_reason,
+                        &quot;usage&quot;: r.usage.model_dump()}
+            except a.RateLimitError:
+                time.sleep(min(30, 2 ** attempt))
+            except a.APIStatusError as e:
+                if &quot;prompt is too long&quot; in str(e):
+                    raise PromptTooLong() from e
+                if e.status_code in (500, 503, 529) and attempt &lt; 4:
+                    time.sleep(min(30, 2 ** attempt)); continue
+                raise
+        raise RuntimeError(&quot;model unavailable after retries&quot;)
+
+class PromptTooLong(Exception):
+    pass
+
+class FakeModel:
+    &quot;&quot;&quot;Scripted replies so the harness can be run and tested without an API key.&quot;&quot;&quot;
+    def __init__(self, script):
+        self.script = iter(script)
+
+    def __call__(self, system, messages, tools, max_tokens):
+        step = next(self.script)
+        content = [{&quot;type&quot;: &quot;text&quot;, &quot;text&quot;: step[&quot;say&quot;]}] if step.get(&quot;say&quot;) else []
+        for name, args in step.get(&quot;tools&quot;, []):
+            content.append({&quot;type&quot;: &quot;tool_use&quot;, &quot;id&quot;: &quot;toolu_&quot; + uuid.uuid4().hex[:8], &quot;name&quot;: name, &quot;input&quot;: args})
+        return {&quot;content&quot;: content, &quot;stop_reason&quot;: &quot;tool_use&quot; if step.get(&quot;tools&quot;) else &quot;end_turn&quot;,
+                &quot;usage&quot;: {&quot;input_tokens&quot;: sum(len(json.dumps(m)) for m in messages) // 4}}
+
+# ---------------------------------------------------------------- the loop
+SYSTEM = (&quot;You are a careful coding agent working in a repository. Read before you edit, &quot;
+          &quot;make the smallest change that fixes the problem, and run the tests to verify.&quot;)
+
+def run_turn(model, log, user_text):
+    log.append(&quot;user&quot;, text=user_text)
+    started, out_cap = time.monotonic(), 8_000
+    for step in range(MAX_STEPS):
+        if time.monotonic() - started &gt; MAX_SECONDS:
+            log.append(&quot;turn_end&quot;, reason=&quot;time_cap&quot;); return &quot;stopped: time cap&quot;
+        try:
+            reply = model(SYSTEM, log.messages(), schemas(), out_cap)
+        except PromptTooLong:
+            log.append(&quot;turn_end&quot;, reason=&quot;context_full&quot;); return &quot;stopped: context full (add compaction)&quot;
+        if reply[&quot;stop_reason&quot;] == &quot;max_tokens&quot; and out_cap &lt; 32_000:
+            out_cap *= 2; continue                     # retry the step with room to finish
+        log.append(&quot;assistant&quot;, content=reply[&quot;content&quot;], usage=reply.get(&quot;usage&quot;), step=step)
+        calls = [b for b in reply[&quot;content&quot;] if b[&quot;type&quot;] == &quot;tool_use&quot;]
+        if not calls:
+            log.append(&quot;turn_end&quot;, reason=&quot;done&quot;)
+            return &quot;&quot;.join(b.get(&quot;text&quot;, &quot;&quot;) for b in reply[&quot;content&quot;] if b[&quot;type&quot;] == &quot;text&quot;)
+        log.append(&quot;tool_results&quot;, results=execute(calls))
+    log.append(&quot;turn_end&quot;, reason=&quot;step_cap&quot;); return &quot;stopped: step cap&quot;
+
+# ---------------------------------------------------------------- demo
+def demo():
+    import tempfile
+    global WORKSPACE
+    WORKSPACE = pathlib.Path(tempfile.mkdtemp())
+    (WORKSPACE / &quot;auth_token.py&quot;).write_text(&quot;def expired(now_ms, issued_ms, ttl_s):\n    return now_ms - issued_ms &gt; ttl_s\n&quot;)
+    (WORKSPACE / &quot;test_auth_token.py&quot;).write_text(
+        &quot;from auth_token import expired\nassert expired(5_000, 0, 10) is False, &#x27;expired too early&#x27;\nprint(&#x27;1 passed&#x27;)\n&quot;)
+    script = [
+        {&quot;say&quot;: &quot;Let me run the test first.&quot;, &quot;tools&quot;: [(&quot;bash&quot;, {&quot;command&quot;: &quot;python test_auth_token.py&quot;})]},
+        {&quot;tools&quot;: [(&quot;read&quot;, {&quot;path&quot;: &quot;auth_token.py&quot;})]},
+        {&quot;say&quot;: &quot;Seconds are compared with milliseconds.&quot;,
+         &quot;tools&quot;: [(&quot;edit&quot;, {&quot;path&quot;: &quot;auth_token.py&quot;, &quot;old_text&quot;: &quot;&gt; ttl_s&quot;, &quot;new_text&quot;: &quot;&gt; ttl_s * 1000&quot;})]},
+        {&quot;tools&quot;: [(&quot;bash&quot;, {&quot;command&quot;: &quot;python test_auth_token.py&quot;})]},
+        {&quot;say&quot;: &quot;Fixed: the TTL is now converted to milliseconds and the test passes.&quot;},
+    ]
+    log = SessionLog(WORKSPACE / &quot;session.jsonl&quot;)
+    print(run_turn(FakeModel(script), log, &quot;The token test fails. Fix it.&quot;))
+    for line in (WORKSPACE / &quot;session.jsonl&quot;).open():
+        e = json.loads(line)
+        detail = e.get(&quot;reason&quot;) or e.get(&quot;text&quot;) or [r[&quot;content&quot;].splitlines()[0] for r in e.get(&quot;results&quot;, [])] \
+            or [b.get(&quot;name&quot;, b.get(&quot;text&quot;, &quot;&quot;))[:40] for b in e.get(&quot;content&quot;, [])]
+        print(f&#x27;{e[&quot;seq&quot;]:&gt;2} {e[&quot;type&quot;]:&lt;13} {detail}&#x27;)
+
+if __name__ == &quot;__main__&quot;:
+    if &quot;--fake&quot; in sys.argv:
+        demo()
+    else:
+        log = SessionLog(f&quot;session-{int(time.time())}.jsonl&quot;)
+        print(run_turn(ClaudeModel(), log, &quot; &quot;.join(a for a in sys.argv[1:]) or &quot;Describe this repository.&quot;))
+</code></pre>
+<p>Running <code>python mini_agent.py --fake</code> creates a small repository with a real bug, lets the scripted model fix it, and prints the event log. This is the actual output:</p>
+<pre data-lang="text" data-file="output"><code>Fixed: the TTL is now converted to milliseconds and the test passes.
+ 1 user          The token test fails. Fix it.
+ 2 assistant     ['Let me run the test first.', 'bash']
+ 3 tool_results  ['exit 1']
+ 4 assistant     ['read']
+ 5 tool_results  ['def expired(now_ms, issued_ms, ttl_s):']
+ 6 assistant     ['Seconds are compared with milliseconds.', 'edit']
+ 7 tool_results  ['edited 1 occurrence']
+ 8 assistant     ['bash']
+ 9 tool_results  ['exit 0']
+10 assistant     ['Fixed: the TTL is now converted to milli']
+11 turn_end      done</code></pre>
+<h3>Walkthrough</h3>
+<ol class="walk">
+<li><b><code>SessionLog</code> is the source of truth.</b> The loop never keeps its own message list; it calls <code>log.messages()</code> before every model call. That one decision gives you resume, crash repair and replay for free (see <a href="#sessions">Sessions</a>).</li>
+<li><b>Crash repair lives in the rebuild.</b> If the log ends with an assistant tool call and no result, <code>messages()</code> appends a synthetic <code>"interrupted"</code> result. Without this, the provider rejects the next request because every <code>tool_use</code> must be followed by its <code>tool_result</code>.</li>
+<li><b>Tools never raise into the loop.</b> <code>run_tool</code> converts unknown tools, policy denials and exceptions into results with <code>is_error</code> set. The model reads them and usually corrects itself on the next step.</li>
+<li><b>Budgets at the source.</b> <code>budget()</code> keeps the head and tail of large outputs. The compaction page replaces this with references to stored blobs.</li>
+<li><b>Deterministic schemas.</b> Tools are sorted by name so the request prefix is byte-identical across calls and the prompt cache keeps hitting.</li>
+<li><b>Three caps.</b> Steps (<code>MAX_STEPS</code>), wall clock (<code>MAX_SECONDS</code>), and an output cap that doubles once a reply is cut off by <code>max_tokens</code>.</li>
+<li><b>Three error paths.</b> Tool errors become observations; API errors (429, 5xx, 529) are retried with exponential backoff inside the adapter; context errors raise <code>PromptTooLong</code>, which the loop handles once (here by stopping; on the compaction page, by compacting).</li>
+</ol>
+
+<h2>When does a turn end?</h2>
+<p>Codex's write-up states the natural rule plainly: a turn ends when the model emits an assistant message with no tool calls<span class="cite" data-r="2"></span>. That is necessary but not sufficient. Every production loop has these exits, and each must leave a resumable history.</p>
+<table class="stack"><thead><tr><th>Exit</th><th>Trigger</th><th>What the harness must do</th><th>In the wild</th></tr></thead><tbody>
+<tr><td>Natural</td><td>Assistant message, no tool calls</td><td>Log turn end, return control</td><td>Every harness</td></tr>
+<tr><td>Step cap</td><td>N model calls in one turn</td><td>Stop, tell the user why, keep the log resumable</td><td>Pi has no step limit by design<span class="cite" data-r="3"></span></td></tr>
+<tr><td>Time cap</td><td>Wall-clock budget exceeded</td><td>Abort running tools, synthesize "interrupted" results</td><td>OpenClaw's per-attempt runtime defaults to 48 hours; model idle and progress deadlines catch stalls sooner<span class="cite" data-r="4"></span></td></tr>
+<tr><td>Budget cap</td><td>Tokens or money for the turn exceeded</td><td>As for the time cap</td><td>Common in hosted agents</td></tr>
+<tr><td>Abort</td><td>Ctrl+C, stop button, a new message in interrupt mode</td><td>Propagate cancellation into tools; return partial results</td><td>Pi propagates abort through the whole pipeline<span class="cite" data-r="3"></span>; in OpenClaw a stop also revokes tool and approval authority<span class="cite" data-r="4"></span></td></tr>
+</tbody></table>
+<div class="warn"><h4>The bug everyone ships once</h4><p style="margin:0">Stop a turn while a tool call is in flight and the history ends with a <code>tool_use</code> that has no <code>tool_result</code>. The next request is rejected and the session looks corrupted. Repair on every exit, and again when rebuilding from the log.</p></div>
+
+<h2>Recovery: errors you will see weekly</h2>
+<table class="stack"><thead><tr><th>Error</th><th>Cause</th><th>Correct response</th></tr></thead><tbody>
+<tr><td>429 rate limit</td><td>Requests or tokens per minute exceeded</td><td>Back off with jitter, honour <code>retry-after</code>, retry</td></tr>
+<tr><td>529 / 503 overloaded</td><td>Provider capacity</td><td>Back off; after N attempts, switch to a fallback model</td></tr>
+<tr><td>Prompt too long</td><td>The window is full</td><td>Compact once and retry; if still too long, fail loudly</td></tr>
+<tr><td>Max output tokens</td><td>Reply cut off mid-thought or mid-tool-call</td><td>Retry the step with a larger cap</td></tr>
+<tr><td>Malformed tool call</td><td>Invalid JSON or wrong types</td><td>Return a validation error as the tool result</td></tr>
+<tr><td>Stream dropped</td><td>Network</td><td>Discard the partial step and retry from the last complete history</td></tr>
+</tbody></table>
+<p>Production harnesses encode these as explicit budgets. Claude Code's loop allows up to three output-token escalations per turn and at most one reactive compaction per turn; on a too-long prompt it tries context collapse, then reactive compaction, then gives up, and it can fall back to another model<span class="cite" data-r="5"></span>. OpenClaw retries with same-model backoff before configured model fallback, gives the fallback a fresh timeout budget, and lets output-limit responses continue from the existing transcript within the retry budget<span class="cite" data-r="4"></span>. If a provider rejects a malformed tool call before dispatch, OpenClaw's runner can continue once from the transcript, and can convert stray text into a tool call once<span class="cite" data-r="4"></span>.</p>
+
+<h2>Streaming and parallel tools</h2>
+<p>A reply can contain several tool calls ("read these four files"). Running them one by one wastes seconds; running all at once is dangerous when two write. Claude Code's solution is the one to copy: every tool is classified as <b>concurrency-safe</b> (reads, searches) or <b>exclusive</b> (writes, shell). Safe tools start as soon as their call finishes streaming, even before the reply is complete, and run in parallel; exclusive ones run one at a time. Results are returned in the order the calls were made. If a shell command fails, a shared abort signal kills sibling subprocesses still running<span class="cite" data-r="5"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 200" role="img" aria-label="Timeline: reads overlap with streaming and each other; writes run in sequence">
+<text class="sm" x="20" y="22">time →</text><path class="ln" d="M70 18H740"/>
+<g data-t="Streaming reply" data-d="The model's reply arrives token by token. Tool-call arguments are parsed as they stream, so a call can be dispatched the moment its JSON closes."><text class="h" x="20" y="56">stream</text><rect class="b" x="80" y="42" width="300" height="20" rx="4"/><text class="sm" x="90" y="57">reply streams in…</text></g>
+<g data-t="Concurrency-safe reads" data-d="Reads and searches start immediately and overlap with each other and with the stream. They cannot interfere because they change nothing."><text class="h" x="20" y="92">read A</text><rect class="t" x="130" y="78" width="160" height="20" rx="4"/><text class="h" x="20" y="120">read B</text><rect class="t" x="190" y="106" width="120" height="20" rx="4"/></g>
+<g data-t="Exclusive tools" data-d="Edits and shell commands wait for the reply to finish and for each other. A failing shell command aborts its still-running siblings."><text class="h" x="20" y="148">edit C</text><rect class="a" x="380" y="134" width="110" height="20" rx="4"/><text class="h" x="20" y="176">bash</text><rect class="r" x="490" y="162" width="190" height="20" rx="4"/></g>
+<text class="sm" x="300" y="96">reads start before the reply ends</text><text class="sm" x="500" y="148">writes run in sequence</text>
+</svg>
+<figcaption>The model still receives results in call order: A, B, C, bash.</figcaption>
+</figure>
+
+<h2>Input that arrives mid-turn</h2>
+<p>Users type while agents work, especially in chat apps. You must decide what a message means when a run is active. OpenClaw lets each channel choose among <code>steer</code>, <code>followup</code>, <code>collect</code> and <code>interrupt</code><span class="cite" data-r="4"></span>; an earlier analysis also describes a <code>steer-backlog</code> variant that steers now and keeps the message for a follow-up<span class="cite" data-r="6"></span>. Pi queues messages and injects them after each turn<span class="cite" data-r="3"></span>.</p>
+<div class="w" id="qsim"><header>Simulator · A message arrives mid-run<small>Agent is on step 3 of a 6-step turn</small></header><div class="wb"><div class="qm" id="qBtns"></div><div class="tl" id="qTl"></div><p class="cap" id="qCap"></p></div></div>
+<p>There is a subtle correctness problem underneath. If an interrupted run is still flushing output when its replacement starts, both may write to the transcript. OpenClaw guards against this with a writer claim: each admitted run records an <code>activeWriterRunId</code>, and every transcript write carries the run id it expects, so a superseded run cannot commit stale data<span class="cite" data-r="4"></span>. Copy this pattern whenever runs can overlap.</p>
+
+<h2>Stateless or stateful requests</h2>
+<p>Some APIs let you send only the new input plus a pointer to the previous response, keeping history on the provider's side. Codex deliberately does not: it resends the full history on every request. The JSON sent grows quadratically with conversation length, but OpenAI's engineers argue that sampling cost dominates network cost and prompt caching makes sampling roughly linear; in return the client stays simple and supports Zero Data Retention customers, whose data the provider may not store. Reasoning carries across turns as encrypted content the provider can decrypt but the client cannot read<span class="cite" data-r="2"></span>. Default to stateless unless you have a strong reason not to.</p>
+
+<h2>Events: make the loop observable</h2>
+<p>A loop that only returns a final string is impossible to build a UI on or debug. Emit events. OpenClaw maps runtime activity onto separate streams: <code>lifecycle</code> (start, finishing, end, error), <code>assistant</code> (text deltas), <code>tool</code> (start, update, end) and <code>compaction</code>; after a definitive end or error, later lifecycle events for that run are suppressed<span class="cite" data-r="4"></span>. DeepSeek Harness goes further and lets plugins rewrite model input, reject a step, replace the model adapter or stop a turn through agent events<span class="cite" data-r="1"></span>. At minimum, emit turn start and end, step start and end with usage, and tool start and end.</p>
+
+<h2>How the harnesses compare</h2>
+<table class="stack"><thead><tr><th>Harness</th><th>Loop design</th></tr></thead><tbody>
+<tr><td>Claude Code</td><td>An async-generator query loop; streaming tool executor with concurrency classes; output-token escalation, one reactive compaction per turn, fallback model<span class="cite" data-r="5"></span></td></tr>
+<tr><td>Codex</td><td>Stateless ReAct-style loop over Server-Sent Events; output items become input items for the next request<span class="cite" data-r="2"></span></td></tr>
+<tr><td>Pi</td><td>Minimal: run tools, feed back, repeat; no step cap; queued messages after each turn<span class="cite" data-r="3"></span></td></tr>
+<tr><td>OpenClaw</td><td>Pi's runner embedded in the gateway; per-session serialization, writer claims, layered timeouts, event streams<span class="cite" data-r="4"></span></td></tr>
+<tr><td>DeepSeek Harness</td><td>The loop is a plugin; steps and turns emit events other plugins can intercept<span class="cite" data-r="1"></span></td></tr>
+</tbody></table>
+
+<h2>Test it</h2>
+<p>Fault-inject every branch of the state machine: a 429, a 529, a dropped stream, malformed tool JSON, a tool that hangs, a tool that returns 2 MB, Ctrl+C in the middle of a shell command, a context overflow on step 40, and a crash between a tool call and its result. A loop is production-grade when each produces a logged, resumable state instead of a crash. With <code>FakeModel</code> you can script every one of these without an API key.</p>
+<div class="keys"><h4>Key takeaways</h4><ul><li>Step, turn, session: one call, one request, one log.</li><li>The turn ends when the model stops calling tools or a cap fires; every exit leaves a valid history.</li><li>Tool errors are observations, API errors are retries, context errors are compaction.</li><li>Parallelize reads, serialize writes, return results in call order.</li><li>Decide what mid-turn input means, and guard the transcript with a writer claim.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Habr. <a href="https://habr.com/en/articles/1070958/">DeepSeek Harness: architecture</a>. 2026.</li>
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. 23 January 2026.</li>
+<li>Mario Zechner. <a href="https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/">What I learned building an opinionated and minimal coding agent</a>. 30 November 2025.</li>
+<li>OpenClaw. <a href="https://docs.openclaw.ai/concepts/agent-loop.md">Agent loop</a> (documentation).</li>
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026.</li>
+<li>Roy Osherove. <a href="https://gist.github.com/royosherove/971c7b4a350a30ac8a8dad41604a95a0">OpenClaw: architecture deep dive</a>. February 2026.</li>
+</ol>

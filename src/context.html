@@ -1,0 +1,137 @@
+<header class="ph"><div class="eb">Primitives · 2 of 11</div><h1>Context engineering</h1>
+<p class="lead">Every model call is a fresh read of one document: the context window. This page covers what goes into that document, in what order, why order matters for both attention and cost, how instruction files and skills keep it small, and how to assemble it in code.</p>
+<div class="meta"><span>Runnable: context_assembler.py</span><span>2 interactive diagrams</span></div></header>
+
+<h2>The problem</h2>
+<p>Two complaints arrive in the same week. "On turn 40 it ignored the rule in our instructions file." And: "nothing changed, but this agent now costs four times as much." Both are context bugs. The first is about <b>attention</b>, what the model can still use in a long window. The second is about <b>caching</b>, whether the provider can reuse work it already did on the start of your prompt (the next page). Context engineering is the discipline of deciding, on every call, which tokens the model sees and where.</p>
+<p>Anthropic defines it as curating and maintaining the optimal set of tokens during inference, including everything that lands in the window besides the prompt itself, and stresses that unlike writing a prompt it happens again every time you decide what to pass to the model<span class="cite" data-r="1"></span>.</p>
+
+<h2>What is actually in the window</h2>
+<p>Click a layer to see what it contains and how often it changes.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 340" role="img" aria-label="Context window layers ordered from stable to volatile">
+<defs><marker id="cx1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="System prompt" data-d="Identity, behavioural rules, tool-use guidance, output style. Written by the harness author. Should not change within a session."><rect class="b" x="40" y="16" width="440" height="36" rx="6"/><text class="h" x="56" y="39">System prompt</text></g>
+<g data-t="Tool schemas" data-d="Name, description and JSON Schema for every tool. Sent on every call; with many MCP servers this can be thousands of tokens. Must be in a deterministic order."><rect class="b" x="40" y="56" width="440" height="36" rx="6"/><text class="h" x="56" y="79">Tool schemas</text></g>
+<g data-t="Skills index and instruction files" data-d="One line per skill plus AGENTS.md / CLAUDE.md files, global then project then subdirectory. Changes only when files change."><rect class="t" x="40" y="96" width="440" height="36" rx="6"/><text class="h" x="56" y="119">Skills index · instruction files</text></g>
+<g data-t="Memory and profile" data-d="Curated facts about the user and project. Hermes freezes this snapshot at session start so writes do not break the cache mid-session."><rect class="t" x="40" y="136" width="440" height="36" rx="6"/><text class="h" x="56" y="159">Memory and profile</text></g>
+<g data-t="Conversation history" data-d="Old user messages and assistant replies. Grows every step; only ever appended to, except during deliberate compaction."><rect class="a" x="40" y="176" width="440" height="36" rx="6"/><text class="h" x="56" y="199">Conversation history</text></g>
+<g data-t="Tool results" data-d="File contents, command output, search hits. Usually the largest share of a coding agent's window, and the main target of compaction."><rect class="a" x="40" y="216" width="440" height="36" rx="6"/><text class="h" x="56" y="239">Tool results</text></g>
+<g data-t="Latest message and environment" data-d="The user's newest request plus volatile facts: current time, working directory, git status. Changes every call, so it goes last."><rect class="r" x="40" y="256" width="440" height="36" rx="6"/><text class="h" x="56" y="279">Latest message · environment</text></g>
+<path class="lnB" d="M520 20V286" marker-end="url(#cx1)"/><text class="h" x="536" y="40">Stable</text><text class="sm" x="536" y="58">same every call: cache it,</text><text class="sm" x="536" y="74">and the model finds it reliably</text>
+<text class="h" x="536" y="250">Volatile</text><text class="sm" x="536" y="268">changes every call:</text><text class="sm" x="536" y="284">put it last</text>
+<text class="sm" x="40" y="322">Order by how often each part changes. That single rule serves attention and cost at once.</text>
+</svg>
+<figcaption>A typical coding agent spends most of its window on tool results, not instructions.</figcaption>
+</figure>
+<h3>How four harnesses order it</h3>
+<table class="stack"><thead><tr><th>Harness</th><th>Assembly order</th></tr></thead><tbody>
+<tr><td>Claude Code</td><td>System prompt (with output style and appended text); environment info including git status, memoized per session; the CLAUDE.md hierarchy, also memoized; path-scoped rules loaded lazily; auto memory prefetched asynchronously; tool metadata (skill descriptions, MCP tool names, deferred definitions); history; tool results; compact summaries<span class="cite" data-r="2"></span></td></tr>
+<tr><td>Codex</td><td>A developer message describing the sandbox; optional developer instructions from config; aggregated user instructions (more specific later); an environment message with working directory and shell; the user's message<span class="cite" data-r="3"></span></td></tr>
+<tr><td>Hermes Agent</td><td>Three tiers: stable (identity, tool guidance, skills), then context files, then volatile (memory, profile, timestamp); the prompt is designed not to change mid-conversation except on explicit actions like switching model<span class="cite" data-r="4"></span></td></tr>
+<tr><td>OpenClaw</td><td>Tooling, safety, skills list, workspace and docs pointers, a timezone without a live clock (for cache stability), heartbeat contract, then bootstrap files such as AGENTS.md, SOUL.md and USER.md, each capped at 20,000 characters<span class="cite" data-r="5"></span></td></tr>
+</tbody></table>
+<p>The orders differ in detail but agree in principle: the closer to the top, the less often it may change.</p>
+
+<h2>Attention is a budget</h2>
+<p>Transformers relate every token to every other token. As the window grows, those relationships are spread thinner, and models have trained on fewer very long sequences. The result is a gradient rather than a cliff: a model remains capable at long context but shows reduced precision at retrieving a single fact and at long-range reasoning<span class="cite" data-r="1"></span>. Practitioners call this <b>context rot</b>. Three consequences:</p>
+<ul>
+<li><b>Smallest sufficient context wins.</b> Every token added must earn its place against the tokens it dilutes. Anthropic's guidance is to find the smallest set of high-signal tokens that makes the desired outcome likely<span class="cite" data-r="1"></span>.</li>
+<li><b>Position matters.</b> Instructions near the start and the latest request at the end are used most reliably; a fact buried among forty tool results is not.</li>
+<li><b>Instructions in history decay.</b> A rule mentioned in turn 3 and never repeated is competing with everything since. Rules that must hold for a whole session belong in an instruction file that is re-sent in the stable prefix, not in chat.</li>
+</ul>
+
+<h2>Instruction files: maps, not manuals</h2>
+<p>Every coding harness reads markdown instruction files from the repository: <code>AGENTS.md</code> (Codex, Pi, OpenClaw and many others) or <code>CLAUDE.md</code> (Claude Code). They are the most leveraged tokens you will write, and the most often abused.</p>
+<h3>The failure of the big file</h3>
+<p>OpenAI's Codex team tried one large AGENTS.md and reports it failed in predictable ways: context is scarce, so a giant file crowds out the task; when everything is marked important, nothing is; and the file rots into a graveyard of stale rules that humans stop maintaining. They replaced it with a short AGENTS.md, roughly 100 lines, that serves as a map pointing into a structured <code>docs/</code> directory treated as the system of record<span class="cite" data-r="6"></span>.</p>
+<h3>Hierarchy and precedence</h3>
+<p>Claude Code shows how far a hierarchy can go. It loads four kinds of memory file: managed policy (for example <code>/etc/claude-code/CLAUDE.md</code> on Linux), user (<code>~/.claude/CLAUDE.md</code>), project (<code>CLAUDE.md</code>, <code>.claude/CLAUDE.md</code> and <code>.claude/rules/*.md</code>) and local (<code>CLAUDE.local.md</code>, gitignored). Discovery walks from the working directory up to the root; files nearer the working directory load later and so get more attention. Rules in nested directories load lazily, only when the agent reads files there. An <code>@include</code> directive pulls in other files, blocks circular references and silently skips missing ones<span class="cite" data-r="2"></span>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 260" role="img" aria-label="Instruction file hierarchy from managed policy to local overrides">
+<defs><marker id="cx2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Managed policy" data-d="Installed by an administrator at an OS path. Loads first, for everyone on the machine. Use it for organisation-wide rules; enforce anything critical with permission rules too."><rect class="r" x="20" y="30" width="160" height="70" rx="10"/><text class="h" x="100" y="60" text-anchor="middle">Managed</text><text class="sm" x="100" y="80" text-anchor="middle">/etc/…/CLAUDE.md</text></g>
+<g data-t="User" data-d="Your personal preferences across every project: tone, tools you like, things you never want done."><rect class="b" x="205" y="30" width="160" height="70" rx="10"/><text class="h" x="285" y="60" text-anchor="middle">User</text><text class="sm" x="285" y="80" text-anchor="middle">~/.claude/CLAUDE.md</text></g>
+<g data-t="Project" data-d="Checked into the repository and shared by the team: build commands, conventions, pointers into docs/. Keep it a map, around 100 lines."><rect class="t" x="390" y="30" width="160" height="70" rx="10"/><text class="h" x="470" y="60" text-anchor="middle">Project</text><text class="sm" x="470" y="80" text-anchor="middle">CLAUDE.md, rules/*.md</text></g>
+<g data-t="Local" data-d="Gitignored personal overrides for one checkout: local paths, credentials hints, experiments."><rect class="a" x="575" y="30" width="160" height="70" rx="10"/><text class="h" x="655" y="60" text-anchor="middle">Local</text><text class="sm" x="655" y="80" text-anchor="middle">CLAUDE.local.md</text></g>
+<g data-t="Nested, lazily loaded" data-d="Rules in subdirectories load only when the agent reads a file there, so a large monorepo pays only for the parts the task touches."><rect class="g" x="390" y="150" width="345" height="70" rx="10"/><text class="h" x="406" y="178">Nested directories</text><text class="sm" x="406" y="198">api/CLAUDE.md loads when the agent reads files in api/</text></g>
+<path class="ln" d="M180 65H203" marker-end="url(#cx2)"/><path class="ln" d="M365 65H388" marker-end="url(#cx2)"/><path class="ln" d="M550 65H573" marker-end="url(#cx2)"/><path class="ln dash" d="M470 100V148" marker-end="url(#cx2)"/>
+<text class="sm" x="20" y="140">load order →  later files sit closer to the task</text><text class="sm" x="20" y="158">and get more attention</text>
+</svg>
+<figcaption>The same idea appears in Codex, which aggregates user instructions from several sources and places more specific ones later.</figcaption>
+</figure>
+<div class="warn"><h4>Instruction files are advice</h4><p style="margin:0">Claude Code delivers CLAUDE.md as a user message rather than system-prompt content, so compliance is probabilistic; deterministic enforcement comes from deny-first permission rules<span class="cite" data-r="2"></span>. If a rule must never be broken, encode it twice: once as an instruction (so the model plans around it) and once as a rule the harness enforces.</p></div>
+<h3>What a good AGENTS.md contains</h3>
+<pre data-lang="markdown" data-file="AGENTS.md"><code># Payments service
+Build: `pnpm i && pnpm build`   Test: `pnpm test` (must pass before you finish)
+Never: edit `vendor/`, change public route names, commit secrets.
+
+## Where things are
+- Architecture and invariants: docs/ARCHITECTURE.md
+- How to add an endpoint: docs/howto/endpoint.md
+- Retry and idempotency rules: docs/RELIABILITY.md
+- Security review checklist: docs/SECURITY.md
+
+## Conventions
+- Small diffs. One concern per change.
+- Prefer existing helpers in src/lib before adding dependencies.</code></pre>
+<p>Commands, hard rules and pointers. Detail lives in the linked docs, which the agent reads only when its task needs them.</p>
+
+<h2>Progressive disclosure</h2>
+<p>The general technique behind short instruction files: keep an <b>index</b> in the window and fetch <b>bodies</b> on demand.</p>
+<h3>Skills</h3>
+<p>A skill is a folder with a <code>SKILL.md</code> whose frontmatter holds at least a name and a one-line description, and whose body holds a procedure. Only the description sits in the prompt; the body loads when a task matches. Hermes documents three levels: a list of names, descriptions and categories (about 3,000 tokens for its whole catalogue), the full skill, and specific reference files within a skill<span class="cite" data-r="7"></span>. Claude Code's parser reads more than fifteen frontmatter fields, including allowed tools, model overrides and a fork execution context, and a skill can register its own hooks when invoked<span class="cite" data-r="2"></span>.</p>
+<p>Skills can also be hidden when irrelevant. Hermes lets a skill declare <code>requires_toolsets</code> (shown only when those tools exist), <code>fallback_for_toolsets</code> (shown only when they are missing) and <code>platforms</code><span class="cite" data-r="7"></span>; OpenClaw gates skills on required binaries, environment variables, config and operating system<span class="cite" data-r="5"></span>.</p>
+<pre data-lang="markdown" data-file="skills/release/SKILL.md"><code>---
+name: release
+description: Cut a release of the payments service to staging and production.
+requires_toolsets: [terminal]
+---
+## When to use
+The user asks to release, ship or deploy the payments service.
+## Procedure
+1. `pnpm test` must pass. 2. `make release VERSION=x.y.z`. 3. Approve the rollout in Argo.
+## Pitfalls
+Never release on Friday after 16:00 IST without the on-call engineer's OK.
+## Verification
+`curl -fsS https://staging.example.com/healthz` returns the new version.</code></pre>
+<h3>Deferred tools</h3>
+<p>The same idea applies to tool schemas. Claude Code can keep some tools deferred: their definitions stay out of the prompt until the model finds them through a tool-search tool<span class="cite" data-r="2"></span>. With dozens of MCP tools, this turns a permanent context cost into a pay-per-use one.</p>
+<h3>Just-in-time retrieval</h3>
+<p>For code, the cheapest index is the filesystem. Claude Code loads CLAUDE.md up front but finds code with glob and grep at the moment it needs it, which avoids maintaining a vector index that goes stale<span class="cite" data-r="1"></span>. Its memory retrieval does not use embeddings either: a model scans memory-file headers and selects up to five files to load<span class="cite" data-r="2"></span>.</p>
+
+<h2>The assembler in code</h2>
+<p>The file below builds a request in volatility order: stable instructions, then instruction files from global to most specific, a cache breakpoint after the stable prefix, a frozen memory snapshot, and volatile facts (time, working directory) appended to the last message rather than the system prompt.</p>
+{{code:context_assembler.py}}
+<pre data-lang="text" data-file="output"><code>0  You are a careful coding agent. Read before you edit; verify with test
+1  Prefer grep and glob to find code. Use edit for small changes, write f
+2  Available skills (read the file before using one): | - deploy: ship to s
+3  &lt;instructions path='/tmp/…/AGENTS.md'&gt; | Use pnpm. Run `pnpm t
+4 CACHE BREAKPOINT &lt;instructions path='/tmp/…/api/AGENTS.md'&gt; | API code: never c
+5  Memory snapshot (frozen for this session): | - prefers small diffs | Timez
+tools: ['bash', 'read']
+last message: [{"type": "text", "text": "Rename the users endpoint handler."}, {"type": "text", "text": "&lt;env&gt;cwd=/tmp/…/api time=2026-12-08 11:41&lt;/env&gt;"}]</code></pre>
+<p>Note that the time appears only in the last message. Putting it in the system prompt would change the first block on every call and defeat the cache entirely, which is the subject of the next page.</p>
+
+<h2>Failure modes</h2>
+<table class="stack"><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Rule ignored late in a session</td><td>Rule lived only in early chat, or the file is too long</td><td>Move it to a short instruction file; enforce critical rules in policy</td></tr>
+<tr><td>Agent cannot find the right doc</td><td>A manual instead of a map</td><td>A short index that names where each topic lives</td></tr>
+<tr><td>Thousands of tokens of tool schemas</td><td>Every MCP server loaded</td><td>Fewer tools, deferred tools, or skills</td></tr>
+<tr><td>Window fills in a few steps</td><td>Raw tool output</td><td>Result budgets and references (see <a href="#compaction">Compaction</a>)</td></tr>
+<tr><td>Cost jumped with no feature change</td><td>Volatile value near the top</td><td>See <a href="#caching">Prompt caching</a></td></tr>
+</tbody></table>
+<h2>Test it</h2>
+<p>Place one constraint at five positions (system prompt, instruction file, turn 2 of history, inside a tool result at step 10, latest message), run a 30-step task that should respect it, and measure how often it is respected at each position across 20 trials. You will measure the attention gradient for your own model and harness, which is worth more than any general claim.</p>
+<div class="keys"><h4>Key takeaways</h4><ul><li>Order the window by volatility; the top must not change mid-session.</li><li>Instruction files are maps of about 100 lines; detail lives in linked docs.</li><li>Index in context, body on demand: skills, deferred tools, grep.</li><li>Instructions advise; critical rules also need enforcement.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Anthropic. <a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">Effective context engineering for AI agents</a>.</li>
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026. Sections 6, 7.2 and context assembly.</li>
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture</a>.</li>
+<li>Roy Osherove. <a href="https://gist.github.com/royosherove/971c7b4a350a30ac8a8dad41604a95a0">OpenClaw: architecture deep dive</a>. February 2026.</li>
+<li>Ryan Lopopolo, OpenAI. <a href="https://openai.com/index/harness-engineering/">Harness engineering</a>. February 2026.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/user-guide/features/skills">Hermes Agent: Skills</a>.</li>
+</ol>

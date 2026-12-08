@@ -1,0 +1,326 @@
+<header class="ph"><div class="eb">Primitives · 3 of 11</div><h1>Prompt caching</h1>
+<p class="lead">Agents re-send their whole history on every step, so the prompt cache decides whether a long session costs a little or a lot. How prefix caching works and why it is a prefix, how Anthropic's and OpenAI's caches differ, every known way to break one, how to lay out a request so it stays warm, how to debug a miss, and how real harnesses protect their hit rate.</p>
+<div class="meta"><span>Runnable: cache_stats.py, prefix_diff.py</span><span>2 simulators</span></div></header>
+
+<p>If you only take one cost lesson from these docs, take this one. An agent's 40-step turn sends the system prompt, the tool schemas and the growing history forty times. Without caching, a turn whose window grows from 20,000 to 100,000 tokens processes about 2.4 million input tokens. With a warm cache, almost all of that is re-read at a small fraction of the price. One line in the wrong place, such as a timestamp in the system prompt, silently turns the cache off, and nothing in the agent's behaviour changes to tell you. This is the most common cause of "the bill quadrupled and nothing changed".</p>
+<p>This page covers:</p>
+<blockquote><ol>
+<li><b>How prefix caching works</b>, and why it can only ever match a prefix</li>
+<li><b>Two providers, two designs</b>: explicit breakpoints versus automatic routing</li>
+<li><b>The cache breakers</b>, including the subtle ones</li>
+<li><b>Laying out a request</b> so the cache stays warm</li>
+<li><b>Debugging a miss</b> with a prefix diff</li>
+<li><b>How harnesses protect the cache</b>: Codex, Claude Code, Hermes, OpenClaw</li>
+<li><b>Caching with subagents, compaction and parallel calls</b></li>
+<li><b>The economics, measurement and failure modes</b></li>
+</ol></blockquote>
+
+<h2>How prefix caching works</h2>
+<p>To process a prompt, a transformer computes internal state for every token: the attention keys and values that each later token will look back at. Because attention in these models is causal, each token's state depends only on the tokens before it. That single property is why caching works and why it has the shape it does. If a new request begins with exactly the same tokens as a recent one, the state for that shared beginning is identical, so the provider can store it and reuse it instead of recomputing it. That reuse is the <b>prompt cache</b>.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 260" role="img" aria-label="Three consecutive calls share a growing prefix; the cached part is reused">
+<g data-t="Call 1" data-d="Nothing is cached yet. The whole prompt is processed and, if caching is enabled, written to the cache (at a small premium with some providers)."><text class="h" x="20" y="44">Call 1</text><rect class="a" x="90" y="28" width="300" height="26" rx="5"/><text class="sm" x="100" y="45">system + tools + task: written to cache</text></g>
+<g data-t="Call 2" data-d="The first part is byte-identical to call 1, so it is read from cache. Only the new tool result and reply are processed at full price and appended to the cache."><text class="h" x="20" y="104">Call 2</text><rect class="t" x="90" y="88" width="300" height="26" rx="5"/><text class="sm" x="100" y="105">cache hit</text><rect class="a" x="392" y="88" width="120" height="26" rx="5"/><text class="sm" x="400" y="105">new: written</text></g>
+<g data-t="Call 3" data-d="The hit grows with the conversation. As long as you only append, each step pays full price only for what is new."><text class="h" x="20" y="164">Call 3</text><rect class="t" x="90" y="148" width="422" height="26" rx="5"/><text class="sm" x="100" y="165">cache hit</text><rect class="a" x="514" y="148" width="120" height="26" rx="5"/><text class="sm" x="522" y="165">new: written</text></g>
+<g data-t="A change near the top" data-d="If one early token differs (a timestamp, a reordered tool), the match stops there. Everything after it is a miss even if identical, because cached state depends on everything before it."><text class="h" x="20" y="224">Call 4</text><rect class="r" x="90" y="208" width="544" height="26" rx="5"/><text class="sm" x="100" y="225">one token changed in the system prompt: everything is a miss</text><rect class="a" x="636" y="208" width="104" height="26" rx="5"/></g>
+</svg>
+<figcaption>The cache matches the longest identical prefix. Change one token near the top and nothing after it can be reused.</figcaption>
+</figure>
+<p>Three properties follow, and every rule on this page comes from them:</p>
+<ul>
+<li><b>Exact match.</b> Not "similar", not "same meaning": identical tokens. Reordered JSON keys, a different tool order, or a changed whitespace character all break the match from that point on.</li>
+<li><b>Prefix only.</b> A change at position 100 changes the state of every token after it, because they all attend to position 100. So order is everything: something volatile near the top invalidates everything below it.</li>
+<li><b>Short-lived.</b> Stored state takes memory on the provider's machines, so entries expire after minutes of disuse unless you pay for longer retention. An agent that waits for a human approval longer than that pays for a cold cache on the next step.</li>
+</ul>
+
+<h2>Two providers, two designs</h2>
+<p>The physics is the same everywhere; the interface is not. The two designs you are most likely to build on differ in who decides where the cache boundaries are.</p>
+<h3>Anthropic: breakpoints you place</h3>
+<p><b>How it works:</b> you mark blocks with <code>cache_control</code>, or set one top-level field and let the API place the breakpoint on the last cacheable block as the conversation grows. The cached prefix is built in a fixed order, <code>tools</code> then <code>system</code> then <code>messages</code>, up to and including the marked block. You may use up to four breakpoints; automatic caching occupies one of them<span class="cite" data-r="6"></span>.</p>
+<p><b>Lifetime and price:</b> the default lifetime is five minutes, refreshed on every hit, with a one-hour option. As multiples of the base input price, five-minute writes cost 1.25×, one-hour writes 2×, and reads 0.1× on most models, lower on some newer ones<span class="cite" data-r="6"></span>.</p>
+<p><b>How a read finds the cache:</b> writes happen only at breakpoints, each storing a hash of the prefix up to it. On a read, the system checks the hash at your breakpoint and then walks backwards one block at a time, at most 20 positions, looking for a stored entry<span class="cite" data-r="6"></span>. This lookback is what lets a single moving breakpoint at the end of a growing conversation keep hitting: the previous request's entry is only a few blocks back.</p>
+<p><b>Minimum size:</b> prompts shorter than a model-specific minimum (512 to 4,096 tokens depending on the model) are processed without caching and without an error. If both cache usage fields come back as zero, the prompt was probably too short<span class="cite" data-r="6"></span>.</p>
+<h3>OpenAI: automatic, routed by prefix</h3>
+<p><b>How it works:</b> caching is automatic for prompts above about 1,024 tokens. Caches live on individual machines, and requests are routed by a hash of the beginning of the prompt (including tool definitions) and, on some models, a <code>prompt_cache_key</code> you supply<span class="cite" data-r="7"></span>.</p>
+<p><b>The routing catch:</b> one cache key is served well up to roughly 15 requests per minute; above that, traffic overflows to other machines that do not hold the cache. For busy shared prefixes OpenAI recommends partitioning traffic across keys deterministically<span class="cite" data-r="7"></span>. For a harness, the natural key is the session id or the agent configuration hash.</p>
+<p><b>Lifetime and price:</b> newer models offer a 30-minute default or a 12-hour option, with reads at 0.1× and writes at a premium; older models used in-memory retention of minutes or an extended 24-hour policy with no write charge<span class="cite" data-r="7"></span>.</p>
+<table class="stack"><thead><tr><th></th><th>Anthropic</th><th>OpenAI</th></tr></thead><tbody>
+<tr><td>Who places boundaries</td><td>You (up to 4 breakpoints) or automatic</td><td>Automatic</td></tr>
+<tr><td>Order of the prefix</td><td>tools → system → messages</td><td>tools and instructions, then input items</td></tr>
+<tr><td>Steering hits</td><td>Breakpoint placement; 20-block lookback</td><td><code>prompt_cache_key</code>; keep each key under ~15 req/min</td></tr>
+<tr><td>Usage fields</td><td><code>cache_read_input_tokens</code>, <code>cache_creation_input_tokens</code>, <code>input_tokens</code> (after last breakpoint only)</td><td><code>input_tokens_details.cached_tokens</code></td></tr>
+<tr><td>Isolation</td><td>Never shared across organizations</td><td>Never shared across organizations</td></tr>
+</tbody></table>
+<div class="note"><b>A measurement trap.</b> On Anthropic's API, <code>input_tokens</code> counts only the tokens after the last breakpoint. Total input is the sum of cache reads, cache writes and <code>input_tokens</code><span class="cite" data-r="6"></span>. Dashboards that plot <code>input_tokens</code> alone will show input "falling" when it has only moved into the cache columns.</div>
+
+<h2>See it break</h2>
+<p>Pick what changed since the previous call.</p>
+<div class="w" id="cacheSim"><header>Simulator · What breaks the cache?<small>Seven blocks of a session plus the new message</small></header><div class="wb"><div class="tgl" id="cacheBtns"></div><div class="cv" id="cacheView"></div><p class="cap" id="cacheCap"></p></div></div>
+
+<h2>The cache breakers</h2>
+<p>OpenAI's Codex team published the most complete list from building a harness on the Responses API<span class="cite" data-r="1"></span>, and Anthropic's documentation adds the parameter-level ones<span class="cite" data-r="6"></span>. Each invalidates the prefix from the point of change.</p>
+<table class="stack"><thead><tr><th>Breaker</th><th>Why it breaks</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Changing the tool list mid-session</td><td>Schemas sit at the very top</td><td>Fix tools per session; use skills, deferred tools, or disable with <code>tool_choice</code>/allowed-tools instead of removing</td></tr>
+<tr><td>Non-deterministic tool order, common with MCP</td><td>Same tools, different bytes; Codex once had a bug from inconsistent ordering</td><td>Sort tools by name</td></tr>
+<tr><td>MCP <code>tools/list_changed</code> honoured mid-session</td><td>Rewrites the tool block</td><td>Defer to the next session, or accept one miss</td></tr>
+<tr><td>Switching models</td><td>Caches are per model</td><td>Switch at session boundaries</td></tr>
+<tr><td>Changing sandbox, approval mode or working directory</td><td>Described in early messages</td><td>Append a new message describing the change</td></tr>
+<tr><td>A live clock or request id in the system prompt</td><td>Changes every call</td><td>Put it in the last message; OpenClaw keeps only the time zone<span class="cite" data-r="2"></span></td></tr>
+<tr><td>Changing <code>tool_choice</code>, adding or removing images, thinking or effort settings</td><td>Invalidates system and message levels on Anthropic's API<span class="cite" data-r="6"></span></td><td>Keep request parameters fixed within a session</td></tr>
+<tr><td>Re-serializing tool inputs with a different key order</td><td>Some languages randomize map order (Go, Swift)<span class="cite" data-r="6"></span></td><td>Store tool inputs as the exact bytes the model produced</td></tr>
+<tr><td>Editing or deleting old messages</td><td>Rewrites the prefix</td><td>Append; compact deliberately and rarely</td></tr>
+</tbody></table>
+<p>The rule underneath all of them, which Codex follows strictly: <b>configuration changes are appended as new items, never applied by editing earlier ones</b>. A sandbox or approval change adds a new developer message; a working-directory change adds a new environment message<span class="cite" data-r="1"></span>. OpenAI's caching guide makes the same point for reasoning effort, recommending a configuration item mid-conversation rather than changing the top-level setting<span class="cite" data-r="7"></span>.</p>
+
+<h2>Laying out a request</h2>
+<p>Since the cache only ever reuses a prefix, the design rule is simple to state: <b>order content from most stable to least stable</b>, and put cache boundaries at the edges between stability tiers.</p>
+<figure class="ix">
+<svg viewBox="0 0 760 330" role="img" aria-label="Request layout by stability with cache breakpoints">
+<defs><marker id="cl1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g data-t="Tools (changes: never within a session)" data-d="Sorted by name, fixed for the session. Deferred tools are listed by name only and loaded on demand, so the block does not change when one is used."><rect class="b" x="20" y="20" width="520" height="44" rx="8"/><text class="h" x="36" y="47">Tools, sorted</text><text class="sm" x="380" y="47">never changes in session</text></g>
+<g data-t="System prompt (changes: never within a session)" data-d="Identity, rules, tool guidance, skills index, instruction files (CLAUDE.md, AGENTS.md), and a frozen memory snapshot taken at session start."><rect class="b" x="20" y="72" width="520" height="70" rx="8"/><text class="h" x="36" y="98">System: rules, skills index, instruction files,</text><text class="h" x="36" y="118">frozen memory snapshot</text></g>
+<g data-t="Breakpoint 1: the stable prefix" data-d="Mark the last block of the stable part. This entry is shared by every step of the session, and by every session with the same configuration, and it survives large jumps in the conversation."><circle class="a" cx="560" cy="142" r="9"/><text class="sm" x="576" y="146">breakpoint 1 (stable)</text></g>
+<g data-t="Conversation history (append-only)" data-d="Messages, tool calls and results, appended in order. Never edited. Configuration changes appear as new messages here, not as edits above."><rect class="t" x="20" y="160" width="520" height="90" rx="8"/><text class="h" x="36" y="186">History: messages, tool calls, results</text><text class="sm" x="36" y="208">append-only; config changes appended as new items</text></g>
+<g data-t="Breakpoint 2: end of history" data-d="Moves to the last block on every step (or use automatic caching). The 20-block lookback finds the previous step's entry."><circle class="a" cx="560" cy="250" r="9"/><text class="sm" x="576" y="254">breakpoint 2 (moving)</text></g>
+<g data-t="Volatile tail" data-d="The new user message plus anything that changes every call: current time, git status, remaining budget. Never cached, so it costs full price, but it is small."><rect class="r" x="20" y="268" width="520" height="44" rx="8"/><text class="h" x="36" y="295">New message + time, env, budget</text><text class="sm" x="380" y="295">changes every call</text></g>
+<path class="ln" d="M700 30V300" marker-end="url(#cl1)"/><text class="sm" x="612" y="24">stable</text><text class="sm" x="612" y="320">volatile</text>
+</svg>
+<figcaption>Click each layer. Two breakpoints: one fixed at the end of the stable part, one moving with the conversation.</figcaption>
+</figure>
+<p>Why two breakpoints rather than one? The moving breakpoint covers the normal case, where each step appends a handful of blocks and the lookback finds the previous entry. The fixed one covers the abnormal case: a step that appends more blocks than the lookback window, for example an injected transcript or a burst of alternating messages. Without it, that step reuses nothing; with it, the step at least reuses the tools and system prompt. The last section of <code>prefix_diff.py</code> below shows exactly this.</p>
+<p><code>context_assembler.py</code> on the <a href="#context">Context</a> page builds a request in this order and puts the breakpoint after the stable part.</p>
+
+<h2>Debugging a miss</h2>
+<p>When the hit rate drops, you need to know which block changed. The provider tells you only how many tokens were read from cache; it does not tell you why the rest were not. The answer is a <b>prefix diff</b>: serialize the previous and current requests in the provider's cache order and find the first difference.</p>
+<pre data-lang="python" data-file="prefix_diff.py"><code>&quot;&quot;&quot;Find out WHY a request missed the prompt cache.
+
+Two tools in one file:
+  1. prefix_diff(prev, curr): serialize two requests in cache order
+     (tools -&gt; system -&gt; messages) and report the first block that differs.
+  2. lookback(): model a breakpoint-based cache with a limited backward
+     lookback, and show why a long agent turn needs a second breakpoint.
+Run: python prefix_diff.py
+&quot;&quot;&quot;
+from __future__ import annotations
+import hashlib, json
+
+def blocks(req: dict) -&gt; list[tuple[str, str]]:
+    &quot;&quot;&quot;Flatten a request into (label, canonical_bytes) blocks in cache order.&quot;&quot;&quot;
+    out = []
+    for t in req.get(&quot;tools&quot;, []):
+        out.append((f&quot;tool:{t[&#x27;name&#x27;]}&quot;, json.dumps(t, sort_keys=False)))   # order matters: no sorting here
+    for i, s in enumerate(req.get(&quot;system&quot;, [])):
+        out.append((f&quot;system[{i}]&quot;, s))
+    for i, m in enumerate(req.get(&quot;messages&quot;, [])):
+        out.append((f&quot;msg[{i}]:{m[&#x27;role&#x27;]}&quot;, json.dumps(m[&quot;content&quot;], sort_keys=False)))
+    return out
+
+def prefix_diff(prev: dict, curr: dict) -&gt; str:
+    a, b = blocks(prev), blocks(curr)
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            j = next(k for k in range(min(len(x[1]), len(y[1])) + 1)
+                     if k == min(len(x[1]), len(y[1])) or x[1][k] != y[1][k])
+            ctx = lambda s: s[max(0, j - 25): j + 25].replace(&quot;\n&quot;, &quot;\\n&quot;)
+            reusable = sum(len(s) for _, s in a[:i])
+            return (f&quot;first difference in block {i} ({y[0]}), char {j}\n&quot;
+                    f&quot;    before: ...{ctx(x[1])}...\n&quot;
+                    f&quot;    after : ...{ctx(y[1])}...\n&quot;
+                    f&quot;    reusable prefix: {reusable:,} chars of {sum(len(s) for _, s in b):,}&quot;)
+    if len(b) &gt;= len(a):
+        return f&quot;pure append: {len(b) - len(a)} new block(s); whole previous prompt reusable&quot;
+    return &quot;current request is shorter: history was truncated or compacted&quot;
+
+# --- a toy breakpoint cache with limited lookback -------------------------
+def h(bs):  # cumulative hash of a prefix
+    return hashlib.sha256(&quot;&quot;.join(s for _, s in bs).encode()).hexdigest()[:12]
+
+class BreakpointCache:
+    def __init__(self, lookback=20):
+        self.entries, self.lookback = set(), lookback
+    def request(self, bs, breakpoints):
+        &quot;&quot;&quot;Read: from each breakpoint walk back up to `lookback` blocks for a hit.
+        Write: one entry per breakpoint (the prefix up to it).&quot;&quot;&quot;
+        hit = 0
+        for bp in breakpoints:
+            for pos in range(bp, max(-1, bp - self.lookback), -1):
+                if h(bs[:pos + 1]) in self.entries:
+                    hit = max(hit, pos + 1); break
+        for bp in breakpoints:
+            self.entries.add(h(bs[:bp + 1]))
+        return hit
+
+if __name__ == &quot;__main__&quot;:
+    tools = [{&quot;name&quot;: n, &quot;description&quot;: f&quot;{n} tool&quot;, &quot;input_schema&quot;: {&quot;type&quot;: &quot;object&quot;}} for n in (&quot;bash&quot;, &quot;edit&quot;, &quot;read&quot;)]
+    base = {&quot;tools&quot;: tools,
+            &quot;system&quot;: [&quot;You are a coding agent. Follow AGENTS.md.&quot;, &quot;AGENTS.md: run pytest before finishing.&quot;],
+            &quot;messages&quot;: [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;fix the TTL bug&quot;},
+                         {&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: [{&quot;type&quot;: &quot;tool_use&quot;, &quot;name&quot;: &quot;bash&quot;, &quot;input&quot;: {&quot;cmd&quot;: &quot;pytest -q&quot;}}]}]}
+
+    print(&quot;== 1. appending a tool result ==&quot;)
+    nxt = json.loads(json.dumps(base)); nxt[&quot;messages&quot;].append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: [{&quot;type&quot;: &quot;tool_result&quot;, &quot;content&quot;: &quot;1 failed&quot;}]})
+    print(prefix_diff(base, nxt))
+
+    print(&quot;\n== 2. a timestamp added to the system prompt ==&quot;)
+    ts = json.loads(json.dumps(nxt)); ts[&quot;system&quot;][0] += &quot; Current time: 12:04:31.&quot;
+    nxt2 = json.loads(json.dumps(ts)); nxt2[&quot;system&quot;][0] = nxt2[&quot;system&quot;][0].replace(&quot;12:04:31&quot;, &quot;12:04:58&quot;)
+    print(prefix_diff(ts, nxt2))
+
+    print(&quot;\n== 3. an MCP server re-listed its tools in a different order ==&quot;)
+    re = json.loads(json.dumps(nxt)); re[&quot;tools&quot;] = [tools[1], tools[0], tools[2]]
+    print(prefix_diff(nxt, re))
+
+    print(&quot;\n== 4. tool input re-serialized with different key order ==&quot;)
+    ko = json.loads(json.dumps(nxt)); ko[&quot;messages&quot;][1][&quot;content&quot;][0][&quot;input&quot;] = {&quot;timeout&quot;: 60, &quot;cmd&quot;: &quot;pytest -q&quot;}
+    k2 = json.loads(json.dumps(nxt)); k2[&quot;messages&quot;][1][&quot;content&quot;][0][&quot;input&quot;] = {&quot;cmd&quot;: &quot;pytest -q&quot;, &quot;timeout&quot;: 60}
+    print(prefix_diff(ko, k2))
+
+    print(&quot;\n== 5. lookback: a step that appends 24 blocks at once ==&quot;)
+    stable = len(blocks(base)) - 1                 # last block of tools+system+first messages
+    for label, bps_fn in ((&quot;breakpoint at end only&quot;, lambda n: [n - 1]),
+                          (&quot;end + stable prefix&quot;, lambda n: [n - 1, stable])):
+        cache, bs = BreakpointCache(lookback=20), blocks(base)
+        cache.request(bs, bps_fn(len(bs)))
+        for step in range(12):
+            k = 24 if step == 8 else 3              # step 8: 24 tool results land at once
+            bs = bs + [(f&quot;s{step}.{j}&quot;, f&quot;payload {step}.{j}&quot;) for j in range(k)]
+            reused = cache.request(bs, bps_fn(len(bs)))
+            if step in (7, 8, 9):
+                print(f&quot;  {label:&lt;24} step {step}: appended {k:&gt;2} blocks, reused {reused:&gt;2} of {len(bs)}&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>== 1. appending a tool result ==
+pure append: 1 new block(s); whole previous prompt reusable
+
+== 2. a timestamp added to the system prompt ==
+first difference in block 3 (system[0]), char 62
+    before: ....md. Current time: 12:04:31....
+    after : ....md. Current time: 12:04:58....
+    reusable prefix: 240 chars of 478
+
+== 3. an MCP server re-listed its tools in a different order ==
+first difference in block 0 (tool:edit), char 10
+    before: ...{"name": "bash", "description": "ba...
+    after : ...{"name": "edit", "description": "ed...
+    reusable prefix: 0 chars of 454
+
+== 4. tool input re-serialized with different key order ==
+first difference in block 6 (msg[1]:assistant), char 49
+    before: ...ame": "bash", "input": {"timeout": 60, "cmd": "pyt...
+    after : ...ame": "bash", "input": {"cmd": "pytest -q", "timeo...
+    reusable prefix: 337 chars of 469
+
+== 5. lookback: a step that appends 24 blocks at once ==
+  breakpoint at end only   step 7: appended  3 blocks, reused 28 of 31
+  breakpoint at end only   step 8: appended 24 blocks, reused  0 of 55
+  breakpoint at end only   step 9: appended  3 blocks, reused 55 of 58
+  end + stable prefix      step 7: appended  3 blocks, reused 28 of 31
+  end + stable prefix      step 8: appended 24 blocks, reused  7 of 55
+  end + stable prefix      step 9: appended  3 blocks, reused 55 of 58</code></pre>
+<p>Walk through the five cases:</p>
+<ol>
+<li><b>Pure append</b> is the healthy case: everything from the previous request is reusable.</li>
+<li><b>The timestamp</b> is found at the exact character where the time differs. Everything above it (the tools) is still reusable; everything from the system prompt on is not.</li>
+<li><b>Tool reordering</b> is the worst case: the difference is in block 0, so nothing at all is reusable. In a real harness with a dozen MCP tools this is tens of thousands of tokens per step.</li>
+<li><b>Key order</b> is the subtle one. The model produced <code>{"timeout": 60, "cmd": ...}</code>; if your harness parses that into a map and re-serializes it in a different order when building the next request, the assistant message no longer matches what was cached. Store the model's bytes.</li>
+<li><b>Lookback</b>: in this toy cache, a step that appends 24 blocks is beyond a 20-block lookback, so with only an end breakpoint nothing is reused for that step. A second breakpoint on the stable prefix rescues the tools and system prompt. (On Anthropic's API, consecutive tool-use or tool-result blocks count as one position<span class="cite" data-r="6"></span>, so parallel tool calls alone rarely trigger this; long injected histories do.)</li>
+</ol>
+<p>Run a prefix diff in CI against a recorded session whenever the context assembler changes. It turns "the bill went up" into a failing test with a line number.</p>
+
+<h2>How harnesses protect the cache</h2>
+<h3>Codex: stateless, but cache-first</h3>
+<p>Codex resends the full history on every request rather than using server-side conversation state. Its engineers argue that because the cache makes re-reading old history cheap, sampling cost grows roughly linearly even though the JSON sent grows quadratically<span class="cite" data-r="1"></span>. The append-only configuration rule above is theirs, as is sorting MCP tools after a bug caused by inconsistent ordering.</p>
+<h3>Claude Code: memoized context and cache-aware compaction</h3>
+<p>Claude Code memoizes its environment block and CLAUDE.md content per session, so they are computed once and stay byte-identical. Its microcompact layer is cache-aware, and a feature flag controls whether compaction reuses the main conversation's cache; a code comment cites a January 2026 experiment in which the non-reusing path had a 98% cache-miss rate<span class="cite" data-r="5"></span>.</p>
+<h3>Hermes: the frozen memory snapshot</h3>
+<p>Memory is tempting to update live: the agent learns a fact, you put it in the prompt. Hermes deliberately does not. Its memory files are rendered into the system prompt once at session start and never change mid-session; writes go to disk immediately but appear in the prompt only from the next session, while tool responses show the live state<span class="cite" data-r="3"></span>. It applies Anthropic cache breakpoints after its stable tier<span class="cite" data-r="4"></span>.</p>
+<h3>OpenClaw: a time zone, not a clock</h3>
+<p>OpenClaw's system prompt includes the user's time zone but not the current time, precisely so the prompt stays identical from call to call<span class="cite" data-r="2"></span>. The agent can still find the time with a tool call when it needs it.</p>
+
+<h2>Caching with subagents, compaction and parallel calls</h2>
+<ul>
+<li><b>Subagents</b> start a new conversation, so they cannot reuse the parent's message cache. They can reuse a stable prefix if every subagent of the same type gets byte-identical tools and system prompt. Give subagent types fixed prompts rather than templating the parent's task into the system prompt; put the task in the first user message.</li>
+<li><b>Compaction</b> is a deliberate cache break: the history after compaction is new. Two mitigations: send the summarization request with the same prefix as the conversation so it reads from the cache (Claude Code's flag above), and compact rarely and early enough that the post-compaction prefix has time to pay back its write.</li>
+<li><b>Parallel requests</b>: a cache entry becomes available only after the first response begins<span class="cite" data-r="6"></span>. If you fan out ten subagents with the same prefix at the same instant, all ten pay to write it. Send one first, wait for its first token, then send the rest.</li>
+<li><b>Pre-warming</b>: both providers support warming a shared prefix before user traffic arrives<span class="cite" data-r="6"></span><span class="cite" data-r="7"></span>. Useful for a gateway whose agents share one large system prompt.</li>
+<li><b>Approval pauses</b>: a human who takes six minutes to approve a command lets a five-minute entry expire. Use a longer lifetime for interactive sessions where approvals are common.</li>
+</ul>
+
+<h2>The economics in numbers</h2>
+<p>Drag the sliders to see what one step costs with and without a warm cache.</p>
+<div class="w" id="budget"><header>Simulator · Cost of one step<small>Illustrative prices in units</small></header><div class="wb"><div class="calc">
+<div><label>System prompt <b id="bSysV"></b><input type="range" id="bSys" min="500" max="20000" step="500" value="3000"></label><label>Tools in the schema list <b id="bToolsV"></b><input type="range" id="bTools" min="4" max="80" step="1" value="20"></label><label>History before this step <b id="bHistV"></b><input type="range" id="bHist" min="0" max="150000" step="2000" value="30000"></label><label>New tool output this step <b id="bOutV"></b><input type="range" id="bOut" min="0" max="40000" step="500" value="4000"></label><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="bCache" checked style="width:18px;height:18px"> Prefix cache is warm</label></div>
+<div><div class="stackbar" id="bBar"></div><div class="legend"><span><i style="background:var(--bA)"></i>system + tools</span><span><i style="background:var(--tA)"></i>history</span><span><i style="background:var(--aA)"></i>new output</span><span><i style="background:var(--paper);border:1px solid var(--rule)"></i>free of 200k</span></div><p style="margin:12px 0 2px;font-size:12.5px;color:var(--muted)">Input cost of this step</p><div class="big" id="bCost"></div><p class="cap" id="bNote"></p></div>
+</div><p class="cap">Assumes 1 unit per uncached input token, 0.1 per cache read, 1.25 per cache write, 300 tokens per tool schema. Output tokens are not counted.</p></div></div>
+<p>The same comparison over a whole turn, computed by the script below: a 40-step turn whose window grows from 20,000 tokens by 2,000 per step, with prices of 1.0 per uncached token, 0.1 per cache read and 1.25 per cache write.</p>
+<pre data-lang="python" data-file="cache_stats.py"><code>&quot;&quot;&quot;cache_stats.py - cache hit rate and cost from logged usage. Run: python cache_stats.py
+Field names follow the Anthropic Messages API usage object.&quot;&quot;&quot;
+PRICE = {&quot;input&quot;: 1.0, &quot;cache_read&quot;: 0.10, &quot;cache_write&quot;: 1.25}   # relative to the base input price
+
+def step_cost(u):
+    return (u.get(&quot;input_tokens&quot;, 0) * PRICE[&quot;input&quot;]
+            + u.get(&quot;cache_read_input_tokens&quot;, 0) * PRICE[&quot;cache_read&quot;]
+            + u.get(&quot;cache_creation_input_tokens&quot;, 0) * PRICE[&quot;cache_write&quot;])
+
+def report(usages):
+    read = sum(u.get(&quot;cache_read_input_tokens&quot;, 0) for u in usages)
+    total = sum(u.get(&quot;input_tokens&quot;, 0) + u.get(&quot;cache_read_input_tokens&quot;, 0)
+                + u.get(&quot;cache_creation_input_tokens&quot;, 0) for u in usages)
+    uncached = total * PRICE[&quot;input&quot;]
+    cost = sum(map(step_cost, usages))
+    return {&quot;hit_rate&quot;: read / total if total else 0.0, &quot;cost_units&quot;: round(cost), &quot;uncached_units&quot;: round(uncached),
+            &quot;saving&quot;: 1 - cost / uncached if uncached else 0.0}
+
+def simulate(steps=40, start=20_000, growth=2_000, broken_prefix=False):
+    usages, window = [], start
+    for i in range(steps):
+        new = growth
+        if broken_prefix or i == 0:            # whole window written to cache again
+            usages.append({&quot;input_tokens&quot;: 0, &quot;cache_creation_input_tokens&quot;: window + new})
+        else:                                  # old prefix read, only the new tail written
+            usages.append({&quot;input_tokens&quot;: 0, &quot;cache_read_input_tokens&quot;: window, &quot;cache_creation_input_tokens&quot;: new})
+        window += new
+    return usages
+
+if __name__ == &quot;__main__&quot;:
+    for name, broken in [(&quot;append-only&quot;, False), (&quot;timestamp in system prompt&quot;, True)]:
+        r = report(simulate(broken_prefix=broken))
+        print(f&quot;{name:&lt;28} hit rate {r[&#x27;hit_rate&#x27;]:.0%}  cost {r[&#x27;cost_units&#x27;]:&gt;9,} units  (uncached {r[&#x27;uncached_units&#x27;]:,})&quot;)
+</code></pre>
+<pre data-lang="text" data-file="output"><code>append-only                  hit rate 96%  cost   359,000 units  (uncached 2,440,000)
+timestamp in system prompt   hit rate 0%  cost 3,050,000 units  (uncached 2,440,000)</code></pre>
+<p>Same work, roughly an eightfold difference. A broken cache is <i>worse</i> than no cache at all, because every step pays the write premium and never collects the read discount. On models with cheaper reads (0.05× or less) the gap is wider still.</p>
+
+<h2>Measuring it</h2>
+<p>Log the provider's usage object on every step (the <a href="#agent-loop">Agent loop</a> page's loop does) and compute, per session:</p>
+<ul>
+<li><b>Hit rate</b>: cache-read tokens divided by total input tokens (reads + writes + uncached).</li>
+<li><b>Write ratio</b>: cache-write tokens divided by total input. A healthy session writes a little every step (the new tail) and reads the rest; a high write ratio means the prefix keeps changing.</li>
+<li><b>First miss step</b>: the first step at which hit rate falls below, say, 50%. If it is step 2, something volatile is near the top.</li>
+<li><b>Cost per successful task</b>, next to all of the above.</li>
+</ul>
+<p>Alert when a deploy lowers the median hit rate. It is almost always one changed line near the top of the prompt, and the prefix diff finds it.</p>
+
+<h2>Failure modes</h2>
+<table class="stack"><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Hit rate near zero from the first step</td><td>Volatile value in the system prompt</td><td>Move it to the last message</td></tr>
+<tr><td>Both cache fields always zero</td><td>Prompt shorter than the model's minimum</td><td>Expected for tiny prompts; nothing to fix</td></tr>
+<tr><td>Hit rate drops after an MCP server reconnects</td><td>Tool list re-enumerated in a different order or with changes</td><td>Sort tools; freeze the list per session</td></tr>
+<tr><td>Occasional single-step total misses in long turns</td><td>Step appended more blocks than the lookback window</td><td>Second breakpoint on the stable prefix</td></tr>
+<tr><td>Hit rate falls as traffic grows (OpenAI)</td><td>One cache key over ~15 req/min overflows to cold machines</td><td>Partition keys deterministically</td></tr>
+<tr><td>Cold cache after every approval</td><td>Users take longer than the cache lifetime</td><td>Longer lifetime for interactive sessions</td></tr>
+<tr><td>Hit rate drops after memory writes</td><td>Memory re-rendered into the prompt mid-session</td><td>Freeze the snapshot per session, as Hermes does</td></tr>
+<tr><td>Each compaction is expensive</td><td>Summary call does not reuse the conversation's cache</td><td>Send the summarization request with the same prefix</td></tr>
+<tr><td>Fan-out of subagents costs ten cache writes</td><td>Parallel requests sent before the first response started</td><td>Send one first, then the rest</td></tr>
+</tbody></table>
+<div class="keys"><h4>Key takeaways</h4><ul><li>The cache is an exact prefix match that expires in minutes, because attention is causal.</li><li>Order content stable → volatile; append, never edit; config changes become new messages.</li><li>Use a fixed breakpoint on the stable prefix and a moving one at the end.</li><li>Store the model's bytes; sort tools; freeze memory and tool lists per session.</li><li>A broken cache can cost more than no cache. Measure hit rate per step and diff prefixes when it drops.</li></ul></div>
+
+<h2>References</h2>
+<ol class="refs">
+<li>Michael Bolin, OpenAI. <a href="https://openai.com/blog/unrolling-the-codex-agent-loop">Unrolling the Codex agent loop</a>. January 2026.</li>
+<li>Roy Osherove. <a href="https://gist.github.com/royosherove/971c7b4a350a30ac8a8dad41604a95a0">OpenClaw: architecture deep dive</a>. February 2026.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/user-guide/features/memory">Hermes Agent: Memory</a>.</li>
+<li>Nous Research. <a href="https://hermesagent.com/docs/developer-guide/architecture">Hermes Agent architecture</a>.</li>
+<li>Liu et al. <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code</a>. arXiv 2604.14228, 2026.</li>
+<li>Anthropic. <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Prompt caching</a>. Claude Platform documentation.</li>
+<li>OpenAI. <a href="https://developers.openai.com/api/docs/guides/prompt-caching">Prompt caching</a>. OpenAI API documentation.</li>
+</ol>
