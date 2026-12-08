@@ -2,7 +2,7 @@
 
 Deep-dive documentation on **agent harness engineering**: the code around a language model that turns it into a working agent.
 
-**Read it:** https://navdeep-singh-3147.github.io/harness-engineering-docs/
+**Read it:** https://navdeep-singh-3147.github.io/harness-engineering-stack/
 
 ## What's inside
 
