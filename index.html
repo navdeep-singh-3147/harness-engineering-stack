@@ -15,6 +15,7 @@
 a{color:var(--bA)}button{font-family:var(--ui)}:focus-visible{outline:2px solid var(--bA);outline-offset:2px;border-radius:4px}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 blockquote{margin:1.4em 0;padding:2px 0 2px 22px;border-left:4px solid var(--bA)}blockquote p{margin:.4em 0}blockquote ol,blockquote ul{margin:.3em 0;padding-left:1.4em}blockquote li{font-weight:600}
+.stack td:first-child code{white-space:nowrap}@media(min-width:641px){td.nw{white-space:nowrap}td.lw{min-width:15em}}
 .hk .hrow{display:flex;align-items:center;gap:2px}.hk .hrow a{flex:1}.hk .tg{border:0;background:none;color:var(--muted);width:26px;height:26px;border-radius:6px;display:grid;place-items:center;cursor:pointer;flex:none}.hk .tg:hover{background:var(--paper);color:var(--ink)}.hk .tg svg{width:14px;height:14px;transition:transform .15s}.hk.shut .tg svg{transform:rotate(-90deg)}.hk.shut>ol{display:none}.hk>ol{margin:1px 0 4px 18px;padding-left:8px;border-left:1px solid var(--rule)}.hk>ol a{font-size:13px}
 </style>
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
@@ -116,7 +117,7 @@ const hl=(src,lang)=>{const re=lang==='json'?/("(?:[^"\\]|\\.)*")(\s*:)?|(\b-?\d
 const cache={};let obs=[];
 const enhance=art=>{
 art.querySelectorAll('pre').forEach(pre=>{const code=pre.querySelector('code');if(!code)return;const lang=pre.dataset.lang||'text',raw=code.textContent;if(lang==='python'||lang==='json'||lang==='toml'||lang==='bash')code.innerHTML=hl(raw,lang==='json'?'json':'python');const h=document.createElement('div');h.className='ch';h.innerHTML=`<span>${esc(pre.dataset.file||lang)}</span><button type="button">Copy</button>`;pre.prepend(h);h.querySelector('button').addEventListener('click',async ev=>{try{await navigator.clipboard.writeText(raw);ev.target.textContent='Copied';ev.target.classList.add('ok')}catch(e){ev.target.textContent='Select and copy'}setTimeout(()=>{ev.target.textContent='Copy';ev.target.classList.remove('ok')},1600)})});
-art.querySelectorAll('table').forEach(t=>{if(!t.parentElement.classList.contains('tbl')){const d=document.createElement('div');d.className='tbl';t.before(d);d.append(t)}});
+art.querySelectorAll('table').forEach(t=>{t.querySelectorAll('tbody tr').forEach(tr=>{const c=tr.cells[0];if(c)c.classList.add(c.textContent.trim().length<=32?'nw':'lw')});if(!t.parentElement.classList.contains('tbl')){const d=document.createElement('div');d.className='tbl';t.before(d);d.append(t)}});
 const refs=[...art.querySelectorAll('.refs li')];
 art.querySelectorAll('.cite').forEach(c=>{const n=c.dataset.r;c.innerHTML=n.split(',').map(x=>{const li=refs[+x-1];return `<button type="button" data-r="${x}" title="${esc(li?li.textContent.trim():'')}">${x}</button>`}).join('')});
 art.querySelectorAll('figure.ix').forEach(f=>{const info=document.createElement('div');info.className='ixinfo';info.innerHTML='Click any part of the diagram for an explanation.';f.querySelector('figcaption')?f.querySelector('figcaption').before(info):f.append(info);
