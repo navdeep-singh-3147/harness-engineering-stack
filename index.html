@@ -150,7 +150,7 @@ let px=cs[0][1][0],py=cs[0][1][1];const pts=[];cs.forEach(c=>{const a=c[1];if(c[
 let ch=false;const f0=fix(cs[0][1][0],cs[0][1][1]);if(f0){const dx=f0[0]-cs[0][1][0],dy=f0[1]-cs[0][1][1];cs[0][1][0]=f0[0];cs[0][1][1]=f0[1];const c1=cs[1];if(c1){if(c1[0]==='H'&&dy)return;if(c1[0]==='V'&&dx)return}ch=true}
 const L=cs[cs.length-1],lp=pts[pts.length-1],fl=fix(lp[0],lp[1]);if(fl&&L[0]!=='Z'){const a=L[1];if(L[0]==='H'){if(fl[1]!==lp[1])return;a[a.length-1]=fl[0]}else if(L[0]==='V'){if(fl[0]!==lp[0])return;a[a.length-1]=fl[1]}else{a[a.length-2]=fl[0];a[a.length-1]=fl[1]}ch=true}
 if(ch)p.setAttribute('d',cs.map(c=>c[0]+c[1].join(' ')).join(''))})};
-const enhance=art=>{art.querySelectorAll('figure:not(.nofit) svg').forEach(s=>{try{fitFig(s)}catch(e){}});
+const enhance=art=>{art.querySelectorAll('figure:not(.nofit) svg').forEach(s=>{try{fitFig(s)}catch(e){}});art.querySelectorAll('figure svg').forEach(s=>{const v=s.viewBox&&s.viewBox.baseVal;if(v&&v.width>200)s.style.width=v.width+'px';s.querySelectorAll('marker').forEach(m=>{const p=m.querySelector('path');if(p&&/z$/i.test(p.getAttribute('d')||'')&&(p.getAttribute('fill')||'currentColor')==='currentColor'){p.setAttribute('d','M1.5 1.5L8.5 5L1.5 8.5');p.setAttribute('fill','none');p.classList.add('chev')}})});
 art.querySelectorAll('pre').forEach(pre=>{const code=pre.querySelector('code');if(!code)return;const lang=pre.dataset.lang||'text',raw=code.textContent;if(lang==='python'||lang==='json'||lang==='toml'||lang==='bash')code.innerHTML=hl(raw,lang==='json'?'json':'python');const h=document.createElement('div');h.className='ch';h.innerHTML=`<span>${esc(pre.dataset.file||lang)}</span><button type="button">Copy</button>`;pre.prepend(h);h.querySelector('button').addEventListener('click',async ev=>{try{await navigator.clipboard.writeText(raw);ev.target.textContent='Copied';ev.target.classList.add('ok')}catch(e){ev.target.textContent='Select and copy'}setTimeout(()=>{ev.target.textContent='Copy';ev.target.classList.remove('ok')},1600)})});
 art.querySelectorAll('table').forEach(t=>{t.querySelectorAll('tbody tr').forEach(tr=>{const c=tr.cells[0];if(c)c.classList.add(c.textContent.trim().length<=32?'nw':'lw')});if(!t.parentElement.classList.contains('tbl')){const d=document.createElement('div');d.className='tbl';t.before(d);d.append(t)}});
 const refs=[...art.querySelectorAll('.refs li')];
@@ -225,7 +225,18 @@ route();
 .art{font-size:14.5px;line-height:1.65}.ph h1{font-size:clamp(1.5rem,3.4vw,1.85rem)}.art h2{font-size:1.2rem;margin-top:1.9em}.art h3{font-size:1rem;margin-top:1.5em}.art h4{font-size:.92rem}.ph .eb{font-size:12.5px}
 .art table{font-size:13px}.art pre{font-size:13.5px;line-height:1.6}figure.ix svg text{font-size:11px}figure.ix svg .h{font-size:11.5px}figure.ix svg .sm{font-size:9.8px}.art .ixinfo{font-size:12.5px}.art figcaption{font-size:12px}.art .note,.art .keys,.art .warn,.art .tip{font-size:13.5px}.art .refs{font-size:13px}.art details.qa>summary{font-size:13px;padding:9px 13px}.art details.qa>div{font-size:13.5px}@media(min-width:641px){.art select{font-size:13.5px;min-height:36px;padding:5px 9px}}.stat b{font-size:16px}.stat span{font-size:12.5px;line-height:1.35}
 @media(max-width:640px){.art pre{font-size:12.8px}.art{font-size:15px}.art table{font-size:13px}}
-svg .bx,svg .b,svg .t,svg .a,svg .r{stroke-width:1.1;filter:drop-shadow(0 1px 1.5px rgba(40,30,20,.08))}figure.ix [data-t]>rect{transition:stroke-width .12s}
+figure{padding:18px 16px 14px}figure svg{width:auto;max-width:100%;height:auto;margin:0 auto}
+figure svg .b{stroke:var(--bB)}figure svg .t{stroke:var(--tB)}figure svg .a{stroke:var(--aB)}figure svg .r{stroke:var(--cB)}figure svg .bx,figure svg .g{fill:var(--side);stroke:var(--rule2)}
+figure svg .b,figure svg .t,figure svg .a,figure svg .r,figure svg .bx{stroke-width:1;transition:filter .15s,stroke-width .15s}
+figure svg g:has(>rect.b)>text{fill:var(--bT)}figure svg g:has(>rect.t)>text{fill:var(--tT)}figure svg g:has(>rect.a)>text{fill:var(--aT)}figure svg g:has(>rect.r)>text{fill:var(--cT)}figure svg g:has(>rect.bx)>text,figure svg g:has(>rect.g)>text{fill:var(--ink)}
+figure svg text{font-size:11px}figure svg .h{font-size:11.5px;font-weight:600}figure svg .sm{font-size:10px}figure svg g[data-t] .sm{fill:currentColor;opacity:.78}figure svg g:has(>rect.b) .sm{fill:var(--bT)}figure svg g:has(>rect.t) .sm{fill:var(--tT)}figure svg g:has(>rect.a) .sm{fill:var(--aT)}figure svg g:has(>rect.r) .sm{fill:var(--cT)}figure svg g:has(>rect.bx) .sm,figure svg g:has(>rect.g) .sm{fill:var(--ink)}
+figure svg .ln{stroke:light-dark(#A9A69B,#77746B);stroke-width:1.3}figure svg>text.sm{paint-order:stroke;stroke:var(--card);stroke-width:5px;stroke-linejoin:round;fill:var(--muted)}
+figure svg marker .chev{fill:none;stroke:light-dark(#8A877D,#8F8B81);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+figure.ix [data-t]:hover>rect,figure.ix [data-t]:hover>polygon,figure.ix [data-t]:hover>circle{stroke-width:1.8;filter:drop-shadow(0 2px 4px rgba(0,0,0,.1))}
+figure.ix g:has(>rect.b){color:var(--bA)}figure.ix g:has(>rect.t){color:var(--tA)}figure.ix g:has(>rect.a){color:var(--aA)}figure.ix g:has(>rect.r){color:var(--cA)}figure.ix g:has(>rect.bx),figure.ix g:has(>rect.g){color:var(--muted)}
+figure.ix [data-t].sel>rect,figure.ix [data-t].sel>polygon,figure.ix [data-t].sel>circle{stroke:currentColor;stroke-width:1.8}
+.art .ixinfo{font-size:10.8px;line-height:1.45;padding:4px 10px;min-height:0;margin-top:12px}.art figcaption{font-size:10.3px;line-height:1.4;margin-top:6px}
+@media(max-width:640px){figure svg{min-width:620px;max-width:none}}
 </style>
 </body>
 </html>
