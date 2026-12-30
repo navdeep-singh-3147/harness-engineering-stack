@@ -123,7 +123,7 @@ const KW=new Set('def class return if elif else for while in not and or is None 
 const hl=(src,lang)=>{const re=lang==='json'?/("(?:[^"\\]|\\.)*")(\s*:)?|(\b-?\d[\d_.]*\b)|(\btrue\b|\bfalse\b|\bnull\b)/g:/(#[^\n]*)|("""[\s\S]*?"""|'''[\s\S]*?'''|f?"(?:[^"\\\n]|\\.)*"|f?'(?:[^'\\\n]|\\.)*')|(\b\d[\d_.]*\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g;let out='',last=0;src.replace(re,(m,a,b,c,d,e,off)=>{out+=esc(src.slice(last,off));last=off+m.length;if(lang==='json'){out+=a?`<span class="${b?'f':'s'}">${esc(a)}</span>${b||''}`:c?`<span class="n">${esc(c)}</span>`:`<span class="k">${esc(d)}</span>`}else if(a)out+=`<span class="c">${esc(a)}</span>`;else if(b)out+=`<span class="s">${esc(b)}</span>`;else if(c)out+=`<span class="n">${esc(c)}</span>`;else if(d){out+=KW.has(d)?`<span class="k">${esc(d)}</span>`:e?`<span class="f">${esc(d)}</span>`:esc(d);if(e)out+=esc(e)}return m});return out+esc(src.slice(last))};
 
 const cache={};let obs=[];
-const fitFig=svg=>{const P=16,Q=9,nodes=[];
+const fitFig=svg=>{const P=20,Q=9,nodes=[];
 svg.querySelectorAll('g').forEach(g=>{const r=g.querySelector(':scope>rect');const ts=[...g.querySelectorAll(':scope>text')];if(!r||!ts.length||g.querySelector(':scope>g,:scope>rect~rect'))return;const an=ts.map(t=>t.getAttribute('text-anchor')||getComputedStyle(t).textAnchor);const mid=an.every(x=>x==='middle');if(!mid&&!an.every(x=>x==='start'))return;const o={x:+r.getAttribute('x'),y:+r.getAttribute('y'),w:+r.getAttribute('width'),h:+r.getAttribute('height')};if(!o.w||!o.h)return;nodes.push({g,r,ts,o,mid})});
 const inside=(a,b)=>a!==b&&a.o.x>=b.o.x&&a.o.y>=b.o.y&&a.o.x+a.o.w<=b.o.x+b.o.w&&a.o.y+a.o.h<=b.o.y+b.o.h;
 const keep=nodes.filter(n=>!nodes.some(m=>inside(m,n)));
@@ -139,7 +139,7 @@ const moves=[];
 keep.forEach(n=>{const o=n.o,w=n.W,h=n.H,cx=o.x+o.w/2;let nx,ny,dx=0,dy=0;
 if(n.mid){const cy=Math.min(Math.max((n.tb.y0+n.tb.y1)/2,o.y+h/2),o.y+o.h-h/2);nx=cx-w/2;ny=cy-h/2}
 else{nx=cx-w/2;ny=o.y+o.h/2-h/2;dx=nx+n.lp-n.tb.x0;dy=ny+(h-(n.tb.y1-n.tb.y0))/2-n.tb.y0;n.ts.forEach(t=>{const tr=t.getAttribute('transform')||'';t.setAttribute('transform',`translate(${dx} ${dy}) ${tr}`)})}
-const rx=+n.r.getAttribute('rx')||0;n.r.setAttribute('x',nx);n.r.setAttribute('y',ny);n.r.setAttribute('width',w);n.r.setAttribute('height',h);n.r.setAttribute('rx',rx>=o.h/2-1?h/2:Math.min(10,h/2));
+const rx=+n.r.getAttribute('rx')||0;n.r.setAttribute('x',nx);n.r.setAttribute('y',ny);n.r.setAttribute('width',w);n.r.setAttribute('height',h);n.r.setAttribute('rx',rx>=o.h/2-1?h/2:Math.min(9,h/2));
 moves.push({o,n:{x:nx,y:ny,w,h}})});
 const fix=(x,y)=>{for(const m of moves){const o=m.o,n=m.n,T=12;const inX=x>=o.x-1&&x<=o.x+o.w+1,inY=y>=o.y-1&&y<=o.y+o.h+1;
 if(inX&&Math.abs(y-o.y)<=T&&y<=o.y+T)return[x,y+(n.y-o.y)];if(inX&&Math.abs(y-(o.y+o.h))<=T)return[x,y+(n.y+n.h-o.y-o.h)];
@@ -229,7 +229,7 @@ figure{padding:18px 16px 14px}figure svg{width:auto;max-width:100%;height:auto;m
 figure svg .b{stroke:var(--bB)}figure svg .t{stroke:var(--tB)}figure svg .a{stroke:var(--aB)}figure svg .r{stroke:var(--cB)}figure svg .bx,figure svg .g{fill:var(--side);stroke:var(--rule2)}
 figure svg .b,figure svg .t,figure svg .a,figure svg .r,figure svg .bx{stroke-width:1;transition:filter .15s,stroke-width .15s}
 figure svg g:has(>rect.b)>text{fill:var(--bT)}figure svg g:has(>rect.t)>text{fill:var(--tT)}figure svg g:has(>rect.a)>text{fill:var(--aT)}figure svg g:has(>rect.r)>text{fill:var(--cT)}figure svg g:has(>rect.bx)>text,figure svg g:has(>rect.g)>text{fill:var(--ink)}
-figure svg text{font-size:11px}figure svg .h{font-size:11.5px;font-weight:600}figure svg .sm{font-size:10px}figure svg g[data-t] .sm{font-size:11px}figure svg g[data-t] .sm{fill:currentColor;opacity:.78}figure svg g:has(>rect.b) .sm{fill:var(--bT)}figure svg g:has(>rect.t) .sm{fill:var(--tT)}figure svg g:has(>rect.a) .sm{fill:var(--aT)}figure svg g:has(>rect.r) .sm{fill:var(--cT)}figure svg g:has(>rect.bx) .sm,figure svg g:has(>rect.g) .sm{fill:var(--ink)}
+figure svg text{font-size:11px}figure svg .h{font-size:11.5px;font-weight:600}figure svg .sm{font-size:10px}figure svg g[data-t] .sm{fill:currentColor;opacity:.78}figure svg g:has(>rect.b) .sm{fill:var(--bT)}figure svg g:has(>rect.t) .sm{fill:var(--tT)}figure svg g:has(>rect.a) .sm{fill:var(--aT)}figure svg g:has(>rect.r) .sm{fill:var(--cT)}figure svg g:has(>rect.bx) .sm,figure svg g:has(>rect.g) .sm{fill:var(--ink)}
 figure svg .ln{stroke:light-dark(#A9A69B,#77746B);stroke-width:1.3}figure svg>text.sm{paint-order:stroke;stroke:var(--card);stroke-width:5px;stroke-linejoin:round;fill:var(--muted)}
 figure svg marker .chev{fill:none;stroke:light-dark(#8A877D,#8F8B81);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 figure.ix [data-t]:hover>rect,figure.ix [data-t]:hover>polygon,figure.ix [data-t]:hover>circle{stroke-width:1.8;filter:drop-shadow(0 2px 4px rgba(0,0,0,.1))}
