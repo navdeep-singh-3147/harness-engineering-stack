@@ -17,7 +17,7 @@
 
 <h2>How prefix caching works</h2>
 <p>To process a prompt, a transformer computes internal state for every token: the attention keys and values that each later token will look back at. Because attention in these models is causal, each token's state depends only on the tokens before it. That single property is why caching works and why it has the shape it does. If a new request begins with exactly the same tokens as a recent one, the state for that shared beginning is identical, so the provider can store it and reuse it instead of recomputing it. That reuse is the <b>prompt cache</b>.</p>
-<figure class="ix">
+<figure class="ix nofit">
 <svg viewBox="0 0 760 260" role="img" aria-label="Three consecutive calls share a growing prefix; the cached part is reused">
 <g data-t="Call 1" data-d="Nothing is cached yet. The whole prompt is processed and, if caching is enabled, written to the cache (at a small premium with some providers)."><text class="h" x="20" y="44">Call 1</text><rect class="a" x="90" y="28" width="300" height="26" rx="5"/><text class="sm" x="100" y="45">system + tools + task: written to cache</text></g>
 <g data-t="Call 2" data-d="The first part is byte-identical to call 1, so it is read from cache. Only the new tool result and reply are processed at full price and appended to the cache."><text class="h" x="20" y="104">Call 2</text><rect class="t" x="90" y="88" width="300" height="26" rx="5"/><text class="sm" x="100" y="105">cache hit</text><rect class="a" x="392" y="88" width="120" height="26" rx="5"/><text class="sm" x="400" y="105">new: written</text></g>

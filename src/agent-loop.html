@@ -95,7 +95,7 @@
 
 <h2>Streaming and parallel tools</h2>
 <p>A reply can contain several tool calls ("read these four files"). Running them one by one wastes seconds; running all at once is dangerous when two write. Claude Code's solution is the one to copy: every tool is classified as <b>concurrency-safe</b> (reads, searches) or <b>exclusive</b> (writes, shell). Safe tools start as soon as their call finishes streaming, even before the reply is complete, and run in parallel; exclusive ones run one at a time. Results are returned in the order the calls were made. If a shell command fails, a shared abort signal kills sibling subprocesses still running<span class="cite" data-r="5"></span>.</p>
-<figure class="ix">
+<figure class="ix nofit">
 <svg viewBox="0 0 760 200" role="img" aria-label="Timeline: reads overlap with streaming and each other; writes run in sequence">
 <text class="sm" x="20" y="22">time →</text><path class="ln" d="M70 18H740"/>
 <g data-t="Streaming reply" data-d="The model's reply arrives token by token. Tool-call arguments are parsed as they stream, so a call can be dispatched the moment its JSON closes."><text class="h" x="20" y="56">stream</text><rect class="b" x="80" y="42" width="300" height="20" rx="4"/><text class="sm" x="90" y="57">reply streams in…</text></g>

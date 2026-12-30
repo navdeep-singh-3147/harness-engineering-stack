@@ -123,7 +123,34 @@ const KW=new Set('def class return if elif else for while in not and or is None 
 const hl=(src,lang)=>{const re=lang==='json'?/("(?:[^"\\]|\\.)*")(\s*:)?|(\b-?\d[\d_.]*\b)|(\btrue\b|\bfalse\b|\bnull\b)/g:/(#[^\n]*)|("""[\s\S]*?"""|'''[\s\S]*?'''|f?"(?:[^"\\\n]|\\.)*"|f?'(?:[^'\\\n]|\\.)*')|(\b\d[\d_.]*\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g;let out='',last=0;src.replace(re,(m,a,b,c,d,e,off)=>{out+=esc(src.slice(last,off));last=off+m.length;if(lang==='json'){out+=a?`<span class="${b?'f':'s'}">${esc(a)}</span>${b||''}`:c?`<span class="n">${esc(c)}</span>`:`<span class="k">${esc(d)}</span>`}else if(a)out+=`<span class="c">${esc(a)}</span>`;else if(b)out+=`<span class="s">${esc(b)}</span>`;else if(c)out+=`<span class="n">${esc(c)}</span>`;else if(d){out+=KW.has(d)?`<span class="k">${esc(d)}</span>`:e?`<span class="f">${esc(d)}</span>`:esc(d);if(e)out+=esc(e)}return m});return out+esc(src.slice(last))};
 
 const cache={};let obs=[];
-const enhance=art=>{
+const fitFig=svg=>{const P=16,Q=9,nodes=[];
+svg.querySelectorAll('g').forEach(g=>{const r=g.querySelector(':scope>rect');const ts=[...g.querySelectorAll(':scope>text')];if(!r||!ts.length||g.querySelector(':scope>g,:scope>rect~rect'))return;const an=ts.map(t=>t.getAttribute('text-anchor')||getComputedStyle(t).textAnchor);const mid=an.every(x=>x==='middle');if(!mid&&!an.every(x=>x==='start'))return;const o={x:+r.getAttribute('x'),y:+r.getAttribute('y'),w:+r.getAttribute('width'),h:+r.getAttribute('height')};if(!o.w||!o.h)return;nodes.push({g,r,ts,o,mid})});
+const inside=(a,b)=>a!==b&&a.o.x>=b.o.x&&a.o.y>=b.o.y&&a.o.x+a.o.w<=b.o.x+b.o.w&&a.o.y+a.o.h<=b.o.y+b.o.h;
+const keep=nodes.filter(n=>!nodes.some(m=>inside(m,n)));
+keep.forEach(n=>{let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;n.ts.forEach(t=>{const b=t.getBBox();x0=Math.min(x0,b.x);y0=Math.min(y0,b.y);x1=Math.max(x1,b.x+b.width);y1=Math.max(y1,b.y+b.height)});n.tb={x0,y0,x1,y1};
+const o=n.o;if(n.mid){n.w=Math.min(o.w,Math.max(x1-x0+2*P,64));n.h=Math.min(o.h,y1-y0+2*Q)}else{const lp=Math.max(10,Math.min(x0-o.x,18));n.lp=lp;n.w=Math.min(o.w,Math.max(x1-x0+2*lp,90));n.h=Math.min(o.h,y1-y0+2*Math.max(Q,Math.min(y0-o.y,14)))}});
+const ends=[];svg.querySelectorAll('line').forEach(l=>{ends.push([+l.getAttribute('x1'),+l.getAttribute('y1')],[+l.getAttribute('x2'),+l.getAttribute('y2')])});
+svg.querySelectorAll('path').forEach(p=>{if(p.closest('marker'))return;const d=p.getAttribute('d')||'';const cs=[...d.matchAll(/([MLHVCQZ])([^MLHVCQZ]*)/g)].map(m=>[m[1],m[2].trim().split(/[\s,]+/).filter(Boolean).map(Number)]);if(!cs.length||cs[0][0]!=='M')return;let px=cs[0][1][0],py=cs[0][1][1];ends.push([px,py]);cs.slice(1).forEach(c=>{const a=c[1];if(c[0]==='H')px=a[a.length-1];else if(c[0]==='V')py=a[a.length-1];else if(a.length>=2){px=a[a.length-2];py=a[a.length-1]}});ends.push([px,py])});
+keep.forEach(n=>{const o=n.o,T=12,M=10;let ylo=1e9,yhi=-1e9,xlo=1e9,xhi=-1e9;ends.forEach(([x,y])=>{const inX=x>=o.x-1&&x<=o.x+o.w+1,inY=y>=o.y-1&&y<=o.y+o.h+1;if(inY&&(Math.abs(x-o.x)<=T||Math.abs(x-o.x-o.w)<=T)){ylo=Math.min(ylo,y);yhi=Math.max(yhi,y)}else if(inX&&(Math.abs(y-o.y)<=T||Math.abs(y-o.y-o.h)<=T)){xlo=Math.min(xlo,x);xhi=Math.max(xhi,x)}});
+const cy=o.y+o.h/2,cx=o.x+o.w/2;if(yhi>-1e9)n.h=Math.min(o.h,Math.max(n.h,2*(Math.max(cy-ylo,yhi-cy)+M)));if(xhi>-1e9)n.w=Math.min(o.w,Math.max(n.w,2*(Math.max(cx-xlo,xhi-cx)+M)))});
+const same=(a,b,k1,k2)=>Math.abs(a.o[k1]-b.o[k1])<1&&Math.abs(a.o[k2]-b.o[k2])<1;
+keep.forEach(n=>{n.H=Math.max(...keep.filter(m=>same(m,n,'y','h')).map(m=>m.h));n.W=Math.max(...keep.filter(m=>same(m,n,'x','w')).map(m=>m.w))});
+const moves=[];
+keep.forEach(n=>{const o=n.o,w=n.W,h=n.H,cx=o.x+o.w/2;let nx,ny,dx=0,dy=0;
+if(n.mid){const cy=Math.min(Math.max((n.tb.y0+n.tb.y1)/2,o.y+h/2),o.y+o.h-h/2);nx=cx-w/2;ny=cy-h/2}
+else{nx=cx-w/2;ny=o.y+o.h/2-h/2;dx=nx+n.lp-n.tb.x0;dy=ny+(h-(n.tb.y1-n.tb.y0))/2-n.tb.y0;n.ts.forEach(t=>{const tr=t.getAttribute('transform')||'';t.setAttribute('transform',`translate(${dx} ${dy}) ${tr}`)})}
+const rx=+n.r.getAttribute('rx')||0;n.r.setAttribute('x',nx);n.r.setAttribute('y',ny);n.r.setAttribute('width',w);n.r.setAttribute('height',h);n.r.setAttribute('rx',rx>=o.h/2-1?h/2:Math.min(10,h/2));
+moves.push({o,n:{x:nx,y:ny,w,h}})});
+const fix=(x,y)=>{for(const m of moves){const o=m.o,n=m.n,T=12;const inX=x>=o.x-1&&x<=o.x+o.w+1,inY=y>=o.y-1&&y<=o.y+o.h+1;
+if(inX&&Math.abs(y-o.y)<=T&&y<=o.y+T)return[x,y+(n.y-o.y)];if(inX&&Math.abs(y-(o.y+o.h))<=T)return[x,y+(n.y+n.h-o.y-o.h)];
+if(inY&&Math.abs(x-o.x)<=T&&x<=o.x+T)return[x+(n.x-o.x),y];if(inY&&Math.abs(x-(o.x+o.w))<=T)return[x+(n.x+n.w-o.x-o.w),y]}return null};
+svg.querySelectorAll('line').forEach(l=>{for(const k of['1','2']){const f=fix(+l.getAttribute('x'+k),+l.getAttribute('y'+k));if(f){l.setAttribute('x'+k,f[0]);l.setAttribute('y'+k,f[1])}}});
+svg.querySelectorAll('path').forEach(p=>{if(p.closest('marker'))return;const d=p.getAttribute('d')||'';if(/[a-z]/.test(d.replace(/e-?\d/g,''))&&!/^[MLHVCQZ\d\s.,\-]+$/.test(d))return;const cs=[...d.matchAll(/([MLHVCQZ])([^MLHVCQZ]*)/g)].map(m=>[m[1],m[2].trim().split(/[\s,]+/).filter(Boolean).map(Number)]);if(!cs.length||cs[0][0]!=='M')return;
+let px=cs[0][1][0],py=cs[0][1][1];const pts=[];cs.forEach(c=>{const a=c[1];if(c[0]==='H'){px=a[a.length-1]}else if(c[0]==='V'){py=a[a.length-1]}else if(c[0]!=='Z'&&a.length>=2){px=a[a.length-2];py=a[a.length-1]}pts.push([px,py])});
+let ch=false;const f0=fix(cs[0][1][0],cs[0][1][1]);if(f0){const dx=f0[0]-cs[0][1][0],dy=f0[1]-cs[0][1][1];cs[0][1][0]=f0[0];cs[0][1][1]=f0[1];const c1=cs[1];if(c1){if(c1[0]==='H'&&dy)return;if(c1[0]==='V'&&dx)return}ch=true}
+const L=cs[cs.length-1],lp=pts[pts.length-1],fl=fix(lp[0],lp[1]);if(fl&&L[0]!=='Z'){const a=L[1];if(L[0]==='H'){if(fl[1]!==lp[1])return;a[a.length-1]=fl[0]}else if(L[0]==='V'){if(fl[0]!==lp[0])return;a[a.length-1]=fl[1]}else{a[a.length-2]=fl[0];a[a.length-1]=fl[1]}ch=true}
+if(ch)p.setAttribute('d',cs.map(c=>c[0]+c[1].join(' ')).join(''))})};
+const enhance=art=>{art.querySelectorAll('figure:not(.nofit) svg').forEach(s=>{try{fitFig(s)}catch(e){}});
 art.querySelectorAll('pre').forEach(pre=>{const code=pre.querySelector('code');if(!code)return;const lang=pre.dataset.lang||'text',raw=code.textContent;if(lang==='python'||lang==='json'||lang==='toml'||lang==='bash')code.innerHTML=hl(raw,lang==='json'?'json':'python');const h=document.createElement('div');h.className='ch';h.innerHTML=`<span>${esc(pre.dataset.file||lang)}</span><button type="button">Copy</button>`;pre.prepend(h);h.querySelector('button').addEventListener('click',async ev=>{try{await navigator.clipboard.writeText(raw);ev.target.textContent='Copied';ev.target.classList.add('ok')}catch(e){ev.target.textContent='Select and copy'}setTimeout(()=>{ev.target.textContent='Copy';ev.target.classList.remove('ok')},1600)})});
 art.querySelectorAll('table').forEach(t=>{t.querySelectorAll('tbody tr').forEach(tr=>{const c=tr.cells[0];if(c)c.classList.add(c.textContent.trim().length<=32?'nw':'lw')});if(!t.parentElement.classList.contains('tbl')){const d=document.createElement('div');d.className='tbl';t.before(d);d.append(t)}});
 const refs=[...art.querySelectorAll('.refs li')];
@@ -198,6 +225,7 @@ route();
 .art{font-size:14.5px;line-height:1.65}.ph h1{font-size:clamp(1.5rem,3.4vw,1.85rem)}.art h2{font-size:1.2rem;margin-top:1.9em}.art h3{font-size:1rem;margin-top:1.5em}.art h4{font-size:.92rem}.ph .eb{font-size:12.5px}
 .art table{font-size:13px}.art pre{font-size:13.5px;line-height:1.6}figure.ix svg text{font-size:11px}figure.ix svg .h{font-size:11.5px}figure.ix svg .sm{font-size:9.8px}.art .ixinfo{font-size:12.5px}.art figcaption{font-size:12px}.art .note,.art .keys,.art .warn,.art .tip{font-size:13.5px}.art .refs{font-size:13px}.art details.qa>summary{font-size:13px;padding:9px 13px}.art details.qa>div{font-size:13.5px}@media(min-width:641px){.art select{font-size:13.5px;min-height:36px;padding:5px 9px}}.stat b{font-size:16px}.stat span{font-size:12.5px;line-height:1.35}
 @media(max-width:640px){.art pre{font-size:12.8px}.art{font-size:15px}.art table{font-size:13px}}
+svg .bx,svg .b,svg .t,svg .a,svg .r{stroke-width:1.1;filter:drop-shadow(0 1px 1.5px rgba(40,30,20,.08))}figure.ix [data-t]>rect{transition:stroke-width .12s}
 </style>
 </body>
 </html>
