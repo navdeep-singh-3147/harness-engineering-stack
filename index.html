@@ -249,6 +249,29 @@ figure.ix [data-t].sel>rect,figure.ix [data-t].sel>polygon,figure.ix [data-t].se
 .part{margin:22px 0 4px;padding:16px 10px 0;border-top:1px solid var(--rule2);color:var(--ink);font:700 17px/1.3 var(--ui);letter-spacing:-.01em}.part:first-child{margin-top:6px;border-top:0;padding-top:8px}.grp{margin:0}.grp.sub{margin-top:6px}.grp.sub>button{font:650 13px var(--ui);color:var(--ink);padding:6px 8px 4px 10px}.grp.sub>button svg{opacity:.45}.grp ol{margin:0}.grp a{padding:4.5px 10px;font-size:13.5px}.grp.sub ol{margin-left:10px}.grp a:not(.act){color:var(--muted)}.grp a:not(.act):hover{color:var(--ink)}.hk .tg{width:24px;height:24px}.grp .hk>ol{margin:1px 0 4px 14px;padding-left:6px;border-left:1px solid var(--rule)}.grp .hk>ol a{font-size:13px}
 .part.p-start{color:light-dark(#B04F2D,#E58B69)}.part.p-primitives{color:light-dark(#1F6BB8,#7DB8F2)}.part.p-harnesses{color:light-dark(#137A58,#5FD0A5)}.part.p-build{color:light-dark(#8F5A08,#F2B857)}.part.p-practice{color:light-dark(#6B4FB0,#B9A3F0)}
 @media(max-width:1023.98px){body:not(.navopen) .side{box-shadow:none}}
+
+/* Colours and surfaces, matched to the coding interview docs */
+.art :not(pre)>code{border:0;background:var(--paper)}
+.art td:first-child{color:var(--ink)}
+.art .tbl{background:var(--card);border-color:var(--rule);border-radius:14px}
+.art pre{border-color:var(--rule);border-radius:12px}
+.art pre{background:var(--card)}
+.ch{background:var(--paper);border:0;border-bottom:1px solid var(--rule)}
+.ch button{border:0;background:none}.ch button:hover{background:var(--rule);color:var(--ink)}
+.art .note,.art .tip,.art .warn,.art .say,.art .keys,.art .trick{border:0;border-radius:12px}
+.art details.qa{border:0;border-top:1px solid var(--rule);border-radius:0;margin:0;background:none}
+.art details.qa>summary{display:flex;align-items:center;padding:13px 2px}
+.art details.qa>summary::before{content:""!important;display:inline-block;width:7px;height:7px;border:solid var(--muted);border-width:0 1.7px 1.7px 0;transform:rotate(-45deg);flex:none;margin:0 14px 0 2px;transition:transform .15s}
+.art details.qa[open]>summary::before{transform:rotate(45deg)}
+.art details.qa[open]>summary{border:0}
+.art details.qa>div{padding:0 2px 12px 23px}
+.art .w{border-color:var(--rule);border-radius:14px}
+.art .w>header{background:none;border-bottom:1px solid var(--rule);color:var(--ink)}
+.art figure{background:var(--card);border:1px solid var(--rule);border-radius:14px;padding:20px 22px}@media(max-width:640px){.art figure{padding-inline:15px}}
+.art blockquote{border-left-color:var(--acc)}
+.pn a{border:0;border-radius:10px;background:var(--side)}.pn a:hover{background:var(--paper)}
+.btn{border:1px solid var(--rule2);background:transparent;color:var(--ink)}.btn:hover{background:var(--paper);border-color:var(--rule2)}
+.btn.on{background:var(--bA);border-color:var(--bA);color:#fff}.btn.on:hover{background:#2b78c4;border-color:#2b78c4}
 </style>
 </body>
 </html>
