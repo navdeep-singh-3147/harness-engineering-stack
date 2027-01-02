@@ -51,7 +51,7 @@ body.collapsed .side{border-right:0}
 </header>
 <div class="scrim" id="scrim"></div>
 <div class="wrap">
-<aside class="side" id="side" aria-label="Documentation"><div class="sidein"><input class="search" id="search" type="search" placeholder="Search pages and headings" aria-label="Search pages and headings"><div id="hits"></div><nav id="nav"></nav></div></aside>
+<aside class="side" id="side" aria-label="Documentation"><div class="sidein"><input class="search" id="search" type="search" placeholder="Search  ( / )" aria-label="Search pages and headings"><div id="hits"></div><nav id="nav"></nav></div></aside>
 <style>
 .main{display:grid;grid-template-columns:minmax(0,1fr);gap:40px;padding:0 max(18px,3.5vw)}
 @media(min-width:1280px){.main{grid-template-columns:minmax(0,1fr) 210px}}
@@ -104,7 +104,7 @@ const NAV=[
  ['claude-code','Claude Code'],['codex','Codex'],['openclaw','OpenClaw'],['hermes','Hermes Agent'],['deepseek','DeepSeek Harness']]],
 ['Build',[['architecture','Reference architecture'],['build-plan','Build it, week by week'],['scaling','Scaling and cost'],['casebook','Production casebook']]],
 ['Practice',[['research','Research program'],['self-test','Self-test questions'],['glossary','Glossary']]]];
-const PAGES=NAV.flatMap(([g0,ps])=>{const g=g0.replace(': ',' / ');return ps.flatMap(([id,t,k])=>[{id,t,g},...(k||[]).map(([cid,ct])=>({id:cid,t:ct,g:g+' / '+t,par:id}))])});
+const PAGES=NAV.flatMap(([g0,ps])=>{const g=g0.replace(/: (.)/,(m,c)=>' / '+c.toUpperCase());return ps.flatMap(([id,t,k])=>[{id,t,g},...(k||[]).map(([cid,ct])=>({id:cid,t:ct,g:g+' / '+t,par:id}))])});
 const chev='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6l4 4 4-4"/></svg>';
 (function(){const R=document.documentElement,M=document.querySelector('.thm'),set=t=>{if(t==='system')delete R.dataset.theme;else R.dataset.theme=t;try{localStorage.setItem('hed-theme',t)}catch(e){}M.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.th===t))};let cur='system';try{cur=localStorage.getItem('hed-theme')||'system'}catch(e){}set(cur);M.addEventListener('click',e=>{const b=e.target.closest('button');if(b)set(b.dataset.th)})})();
 const li=([id,t,k])=>k?`<li class="hk shut"><div class="hrow"><a href="#${id}" data-id="${id}">${esc(t)}</a><button type="button" class="tg" aria-expanded="false" aria-label="Show ${esc(t)} pages">${chev}</button></div><ol>${k.map(([c,ct])=>`<li><a href="#${c}" data-id="${c}">${esc(ct)}</a></li>`).join('')}</ol></li>`:`<li><a href="#${id}" data-id="${id}">${esc(t)}</a></li>`;
@@ -112,9 +112,38 @@ const li=([id,t,k])=>k?`<li class="hk shut"><div class="hrow"><a href="#${id}" d
 o+=sub?`<div class="grp sub" data-g="${esc(g)}"><button type="button" aria-expanded="true">${esc(sub[0].toUpperCase()+sub.slice(1))}${chev}</button><ol>${ps.map(li).join('')}</ol></div>`:`<div class="grp flat" data-g="${esc(g)}"><ol>${ps.map(li).join('')}</ol></div>`}$('nav').innerHTML=o}
 $('nav').addEventListener('click',e=>{const t=e.target.closest('.tg');if(t){const l=t.closest('.hk');l.classList.toggle('shut');t.setAttribute('aria-expanded',!l.classList.contains('shut'))}});
 $('nav').addEventListener('click',e=>{const b=e.target.closest('.grp>button');if(b){const g=b.parentElement;g.classList.toggle('shut');b.setAttribute('aria-expanded',!g.classList.contains('shut'))}if(e.target.closest('a')&&innerWidth<1024)setNav(false)});
-let HEADS=null,jump=null;$('search').addEventListener('input',async e=>{const q=e.target.value.trim().toLowerCase();if(!HEADS){try{HEADS=await(await fetch('pages/heads.json')).json()}catch(x){HEADS={}}}
-const H=q.length>1?PAGES.flatMap(p=>[...(p.t.toLowerCase().includes(q)?[[p,'']]:[]),...(HEADS[p.id]||[]).filter(h=>h.toLowerCase().includes(q)).map(h=>[p,h])]).slice(0,24):[];
-$('nav').hidden=q.length>1;$('hits').innerHTML=q.length>1?(H.length?H.map(([p,h])=>`<a href="#${p.id}" data-h="${esc(h)}">${esc(h||p.t)}${h?`<small>${esc(p.t)}</small>`:''}</a>`).join(''):'<p>No page title or heading matches.</p>'):''});
+/* search: page titles, other names, section headings, page text and glossary terms; small typing mistakes are allowed */
+let IX=null,jump=null,sQ=0;
+const sNorm=s=>s.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,' ').trim(),sStem=w=>w.length>3&&/[^s]s$/.test(w)?w.slice(0,-1):w,sTok=s=>sNorm(s).split(' ').filter(Boolean).map(sStem);
+const SSTOP=new Set('a an and are do does for how i in is it me of on or show the to what when where which with'.split(' '));
+const sLoad=async()=>{if(IX)return IX;let d;try{d=await(await fetch('pages/search.json')).json()}catch(e){return null}
+const V=new Set(),E=d.e.map(([k,p,t,j,also,body])=>{const pg=PAGES.find(x=>x.id===p)||{t:'',g:''},T=sTok(t),A=also.map(x=>[sNorm(x),sTok(x)]);const ctx=new Set([...sTok(pg.t),...sTok(pg.g||'')]);
+const aw=new Set(A.flatMap(x=>x[1]));[...T,...aw].forEach(w=>V.add(w));
+return {k,p,t,j,pg,also:n=>also.find(x=>sNorm(x)===n)||n,n:sNorm(t),T,A,aw:[...aw],ctx,b:body?body.split(' '):[],g:sNorm(t).replace(/ /g,''),ag:A.map(x=>x[0].replace(/ /g,''))}});
+E.forEach(e=>{e.bs=new Set(e.b)});const B=new Set(E.flatMap(e=>e.b));return IX={E,V:[...V],B,BL:[...B]}};
+const sDist=(a,b,m)=>{if(Math.abs(a.length-b.length)>m)return 9;let p2=null,p=[...Array(b.length+1).keys()];for(let i=1;i<=a.length;i++){const c=[i];for(let j=1;j<=b.length;j++){c[j]=Math.min(p[j]+1,c[j-1]+1,p[j-1]+(a[i-1]===b[j-1]?0:1));if(p2&&j>1&&a[i-1]===b[j-2]&&a[i-2]===b[j-1])c[j]=Math.min(c[j],p2[j-2]+1)}p2=p;p=c}return p[b.length]};
+const sWord=(e,w)=>{if(e.T.includes(w))return 10;if(e.aw.includes(w))return 8.5;if(w.length>1&&e.T.some(x=>x.startsWith(w)))return 7;if(w.length>1&&e.aw.some(x=>x.startsWith(w)))return 5.5;if(e.ctx.has(w))return 3;if(e.bs.has(w))return 1.5;return w.length>3&&e.b.some(x=>x.startsWith(w))?.8:0};
+const sFind=(ix,q)=>{const n=sNorm(q);let W=sTok(q);const C=W.filter(w=>!SSTOP.has(w));if(C.length)W=C;if(!W.length)return {H:[],fix:''};const g=n.replace(/ /g,'');
+const known=w=>ix.V.some(x=>x===w||x.startsWith(w))||ix.B.has(w)||(w.length>3&&ix.BL.some(x=>x.startsWith(w)))||ix.E.some(e=>e.g===g||e.ag.includes(g));let fix=false;
+W=W.map(w=>{if(w.length<4||/^\d+$/.test(w)||known(w))return w;const m=w.length>6?2:1;let b=null,bd=m+1;for(const x of [...ix.V,...ix.BL]){const d=sDist(w,x,m);if(d<bd||d===bd&&b&&d<=m&&x[0]===w[0]&&b[0]!==w[0]){bd=d;b=x}}if(b){fix=true;return b}return w});
+const fq=fix?W.join(' '):n,fg=fq.replace(/ /g,'');
+const run=miss=>ix.E.map(e=>{let s=0,z=0,low=99;const whole=fg.length>2&&(e.g===fg||e.ag.includes(fg));for(const w of W){const v=sWord(e,w);if(!v&&!whole)z++;s+=v;low=Math.min(low,v)}if(z>miss)return null;s/=W.length;
+const txt=low<2&&!whole;if(e.n===fq||e.g===fg)s+=14;else if(e.A.some(x=>x[0]===fq)||e.ag.includes(fg))s+=10;else if(e.n.startsWith(fq+' '))s+=7;else if((' '+e.n+' ').includes(' '+fq+' '))s+=5;else if(W.length>1&&e.A.some(x=>x[0].includes(fq)))s+=4;
+s+=[2.5,.6,0,0,0,1][e.k]-e.T.length*.08-z*4;return {e,s,txt}}).filter(Boolean).sort((a,b)=>a.txt-b.txt||b.s-a.s);
+let H=run(0),near=false;if(!H.length&&W.length>1){H=run(W.length>3?2:1).filter(h=>h.s>1);near=true}
+return {H:H.slice(0,30),fix:fix?W.join(' '):'',near}};
+const sMark=(t,W)=>{let o=esc(t);const L=W.filter(w=>w.length>1).sort((a,b)=>b.length-a.length).map(w=>w.replace(/[^a-z0-9]/g,''));return L.length?o.replace(new RegExp(`\\b(${L.join('|')})`,'gi'),'<mark>$1</mark>'):o};
+const sDraw=async()=>{const q=$('search').value.trim(),my=++sQ;if(q.length<2){$('nav').hidden=false;$('hits').innerHTML='';return}$('nav').hidden=true;const ix=await sLoad();if(my!==sQ)return;
+if(!ix){$('hits').innerHTML='<p>The search could not be loaded. Reload the page to try again.</p>';return}
+const {H,fix,near}=sFind(ix,q),W=fix?fix.split(' '):sTok(q);let sep=false;
+$('hits').innerHTML=(fix?`<p>Showing results for <b>${esc(fix)}</b></p>`:near&&H.length?'<p>Nothing has all of these words. Closest matches:</p>':'')+(H.length?H.map(({e,txt})=>{let h='';if(txt&&!sep&&e.k!==5){sep=true;h='<p class="sx">In the text</p>'}
+if(e.k===5)return h+`<div class="sdef"><b>${sMark(e.t,W)}</b>${esc(e.j)}</div>`;
+const via=!txt&&!W.every(w=>e.T.some(x=>x.startsWith(w)))&&e.A.find(x=>W.every(w=>x[1].some(y=>y.startsWith(w)))),where=e.k===0?(e.pg.g||'Page').replace(/ \/ /g,' · '):e.pg.t;
+return h+`<a href="#${e.p}" data-h="${esc(e.j||'')}">${sMark(e.t,W)}<small>${via?'Also called: '+esc(e.also(via[0]))+' · ':''}${esc(where)}</small></a>`}).join(''):`<p>Nothing found for “${esc(q)}”. Try a shorter word.</p>`)};
+$('search').addEventListener('input',sDraw);$('search').addEventListener('focus',()=>{sLoad()},{once:true});
+$('search').addEventListener('keydown',e=>{const L=[...$('hits').querySelectorAll('a')];if(e.key==='Enter'&&L[0]){e.preventDefault();L[0].click()}else if(e.key==='ArrowDown'&&L[0]){e.preventDefault();L[0].focus()}else if(e.key==='Escape'){$('search').value='';sDraw()}});
+$('hits').addEventListener('keydown',e=>{const L=[...$('hits').querySelectorAll('a')],i=L.indexOf(document.activeElement);if(e.key==='ArrowDown'){e.preventDefault();(L[i+1]||L[0]).focus()}else if(e.key==='ArrowUp'){e.preventDefault();(i>0?L[i-1]:$('search')).focus()}});
+document.addEventListener('keydown',e=>{if(e.key==='/'&&!e.metaKey&&!e.ctrlKey&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)&&!document.activeElement.isContentEditable){e.preventDefault();setNav(true);$('search').focus();$('search').select()}});
 $('hits').addEventListener('click',e=>{const a=e.target.closest('a');if(!a)return;jump=a.dataset.h||null;if(innerWidth<1024)setNav(false);if(location.hash===a.getAttribute('href')){e.preventDefault();land()}});
 const land=()=>{if(!jump)return;const want=jump;jump=null;const h=[...document.querySelectorAll('#art h2,#art h3')].find(x=>x.textContent.trim()===want);if(h)h.scrollIntoView()};
 
@@ -282,6 +311,7 @@ pre,code{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
 .io{border:1px solid var(--rule);border-radius:12px;margin:1.2em 0 1.4em;overflow:hidden;background:var(--card)}.io pre{margin:0!important;border:0;border-radius:0;background:var(--card)}.io pre+pre{border-top:1px solid var(--rule)}
 .io pre[data-lang=out] .ch{background:none;border:0;padding:8px 16px 0;font-weight:500}.io pre[data-lang=out] .ch button{display:none}.io pre[data-lang=out] code{padding-top:4px}
 pre code{scrollbar-width:thin;scrollbar-color:var(--rule2) transparent}pre code::-webkit-scrollbar{height:8px}pre code::-webkit-scrollbar-thumb{background:var(--rule2);border-radius:8px}
+#hits .sdef{padding:9px 11px;margin:3px 0;border-radius:8px;background:var(--aW);font:13px/1.5 var(--ui);color:var(--ink)}#hits .sdef b{display:block}#hits .sx{margin:12px 0 2px;padding:0 10px;font:600 12px var(--ui);color:var(--muted)}#hits mark{background:none;padding:0;color:inherit;font-weight:650}#hits a:focus-visible{outline:2px solid var(--bA);outline-offset:-2px}
 </style>
 <script>(()=>{const fit=()=>{if(innerWidth<900)return;document.querySelectorAll('.art pre[data-lang=text] code,.art pre[data-lang=out] code').forEach(c=>{if(c.dataset.fit||!c.clientWidth)return;c.dataset.fit=1;const r=c.clientWidth/c.scrollWidth;if(r<1)c.style.fontSize=Math.max(.8,r*.985)+'em'})};let t;new MutationObserver(()=>{clearTimeout(t);t=setTimeout(fit,60)}).observe(document,{childList:true,subtree:true})})()</script>
 </body>
